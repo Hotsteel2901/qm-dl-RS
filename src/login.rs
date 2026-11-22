@@ -676,9 +676,14 @@ impl CurlJar {
         if std::env::var_os("QQMUSIC_DEBUG").is_some() {
             eprintln!("[curl] {cmd:?}");
         }
-        let out = cmd
-            .output()
-            .context("调用 curl 失败（登录流程需要系统里有 curl）")?;
+        let out = match cmd.output() {
+            Ok(out) => out,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Android 等精简环境没有系统 curl，自动回退到 reqwest 客户端。
+                return self.run_reqwest(url, headers, data);
+            }
+            Err(e) => return Err(e).context("调用 curl 失败（登录流程需要系统里有 curl）"),
+        };
         if !out.status.success() {
             bail!(
                 "curl 请求失败（退出码 {:?}）：{}",
@@ -692,6 +697,84 @@ impl CurlJar {
         Ok(HttpOut {
             status,
             headers,
+            body,
+        })
+    }
+
+    fn run_reqwest(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        data: Option<String>,
+    ) -> Result<HttpOut> {
+        let mut builder = reqwest::blocking::Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(p) = &self.proxy {
+            builder =
+                builder.proxy(reqwest::Proxy::all(p).with_context(|| format!("无效代理: {p}"))?);
+        }
+        if self.insecure {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+        let client = builder.build().context("创建登录 HTTP 客户端失败")?;
+        let mut req = if let Some(body) = data {
+            client.post(url).body(body)
+        } else {
+            client.get(url)
+        };
+        let mut has_cookie_header = false;
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("cookie") {
+                has_cookie_header = true;
+            }
+            req = req.header(*k, *v);
+        }
+        if !has_cookie_header {
+            let jar = self.cookies().unwrap_or_default();
+            if !jar.is_empty() {
+                let cookie_str = jar
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                req = req.header("Cookie", cookie_str);
+            }
+        }
+        let resp = req.send().context("HTTP 请求失败")?;
+        let status = resp.status().as_u16();
+        let mut resp_headers = Vec::new();
+        let mut jar = self.cookies().unwrap_or_default();
+        let mut jar_changed = false;
+        for (name, val) in resp.headers() {
+            let k = name.as_str().to_string();
+            let v = val.to_str().unwrap_or("").to_string();
+            if k.eq_ignore_ascii_case("set-cookie") {
+                if let Some(pair) = v.split(';').next() {
+                    if let Some((ck, cv)) = pair.split_once('=') {
+                        let ck = ck.trim();
+                        if !ck.is_empty() {
+                            jar.insert(ck.to_string(), cv.trim().to_string());
+                            jar_changed = true;
+                        }
+                    }
+                }
+            }
+            resp_headers.push((k, v));
+        }
+        if jar_changed {
+            let mut lines = String::new();
+            for (k, v) in &jar {
+                lines.push_str(&format!(".qq.com\tTRUE\t/\tFALSE\t0\t{k}\t{v}\n"));
+            }
+            let _ = std::fs::write(&self.jar, lines);
+        }
+        let body = resp.bytes().context("读取响应体失败")?.to_vec();
+        Ok(HttpOut {
+            status,
+            headers: resp_headers,
             body,
         })
     }

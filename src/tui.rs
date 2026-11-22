@@ -1,10 +1,10 @@
 //! 全屏终端界面（ratatui）。
 //!
-//! 设计目标：搜索、结果多选、下载队列实时进度、扫码登录、播放/打开文件，
+//! 设计目标：搜索、分页、结果多选、下载队列实时进度、重试/取消、扫码登录、播放/打开文件，
 //! 全部在一个进程里完成，下载流程与 CLI / WebUI 共用 [`crate::flow`]。
 //!
 //! 线程模型：
-//!   - 主线程只负责输入、状态和渲染；
+//!   - 主线程只负责输入（键盘/鼠标）、状态和渲染；
 //!   - 搜索每次起一个短线程；
 //!   - 下载只有一个常驻 worker，按队列串行处理，避免同时压垮接口；
 //!   - worker 通过 mpsc 发结构化事件，绝不直接打印到终端。
@@ -12,19 +12,20 @@
 use anyhow::{bail, Context, Result};
 use crossterm::cursor::Show;
 use crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Margin, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap,
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Row,
+    Scrollbar, ScrollbarOrientation, ScrollbarState, Table, TableState, Wrap,
 };
 use ratatui::{DefaultTerminal, Frame, Terminal};
 use std::collections::HashSet;
@@ -45,14 +46,29 @@ use crate::login::{self, LoginKind, LoginOpts};
 use crate::util;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+// 现代翡翠暗色主题色板
+const BG: Color = Color::Rgb(11, 17, 16);
+const BG_SURFACE: Color = Color::Rgb(16, 25, 23);
+const BG_HEADER: Color = Color::Rgb(14, 23, 20);
+const BG_SELECTED: Color = Color::Rgb(24, 52, 40);
+const BG_PILL: Color = Color::Rgb(22, 35, 31);
+const BG_KEYCAP: Color = Color::Rgb(28, 44, 38);
+
 const ACCENT: Color = Color::Rgb(49, 194, 124);
-const ACCENT_DIM: Color = Color::Rgb(35, 110, 78);
-const BG: Color = Color::Rgb(10, 16, 14);
-const FG: Color = Color::Rgb(224, 236, 230);
-const BG_SELECTED: Color = Color::Rgb(24, 48, 38);
-const FG_DIM: Color = Color::Rgb(120, 130, 126);
-const FG_WARN: Color = Color::Rgb(230, 180, 80);
-const FG_ERR: Color = Color::Rgb(235, 100, 100);
+const ACCENT_BRIGHT: Color = Color::Rgb(92, 226, 158);
+const ACCENT_DIM: Color = Color::Rgb(42, 82, 66);
+const BORDER_IDLE: Color = Color::Rgb(36, 56, 48);
+
+const FG: Color = Color::Rgb(230, 240, 235);
+const FG_SOFT: Color = Color::Rgb(176, 194, 186);
+const FG_DIM: Color = Color::Rgb(114, 132, 125);
+const FG_CYAN: Color = Color::Rgb(98, 196, 234);
+const FG_FLAC: Color = Color::Rgb(196, 142, 255);
+const FG_WARN: Color = Color::Rgb(240, 185, 85);
+const FG_ERR: Color = Color::Rgb(242, 108, 108);
+
+const PAGE_SIZE: usize = 25;
 
 pub struct Options {
     pub out: PathBuf,
@@ -81,12 +97,9 @@ pub fn run(options: Options) -> Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         bail!("TUI 需要在交互式终端中运行；脚本环境请用 CLI 子命令，或使用 `qqmusic-dl web`");
     }
-    // 在进入备用屏之前先校验 Cookie，避免错误信息被 alt-screen 吃掉。
     let auth = options.load_auth()?;
     let mut app = App::new(options, auth)?;
 
-    // 只安装一次钩子。ratatui::init 每次调用都会再包一层 panic hook，
-    // 登录挂起/恢复反复 init 会让钩子无限嵌套；这里手工管理终端生命周期。
     UI_THREAD.set(thread::current().id()).ok();
     install_panic_hook();
     install_signal_handlers();
@@ -103,10 +116,7 @@ pub fn run(options: Options) -> Result<()> {
     result
 }
 
-/// UI 线程 id。panic 钩子只在 UI 线程恢复终端；下载 worker 崩溃时写日志，
-/// 不能把正在运行的 TUI 切回主屏。
 static UI_THREAD: OnceLock<ThreadId> = OnceLock::new();
-/// SIGTERM / SIGHUP 置位，让事件循环走正常退出路径并恢复终端。
 static TERMINATE: AtomicBool = AtomicBool::new(false);
 
 fn init_terminal() -> Result<DefaultTerminal> {
@@ -114,7 +124,8 @@ fn init_terminal() -> Result<DefaultTerminal> {
     execute!(
         std::io::stdout(),
         EnterAlternateScreen,
-        EnableBracketedPaste
+        EnableBracketedPaste,
+        EnableMouseCapture
     )
     .context("进入备用屏幕失败")?;
     let backend = CrosstermBackend::new(std::io::stdout());
@@ -128,6 +139,7 @@ fn leave_terminal() {
     let _ = disable_raw_mode();
     let _ = execute!(
         std::io::stdout(),
+        DisableMouseCapture,
         DisableBracketedPaste,
         LeaveAlternateScreen,
         Show
@@ -236,7 +248,6 @@ impl JobStatus {
         )
     }
 
-    /// 校验阶段下载已完成，取消已无意义；只对真正会中断的任务显示/接受取消。
     fn can_cancel(self) -> bool {
         matches!(
             self,
@@ -257,6 +268,8 @@ struct TuiJob {
     mid: String,
     name: String,
     artist: String,
+    requested_quality: Quality,
+    requested_preview: bool,
     quality: Quality,
     status: JobStatus,
     downloaded: u64,
@@ -273,19 +286,27 @@ struct TuiJob {
 }
 
 impl TuiJob {
-    fn new(id: u64, song: &Song, quality: Quality, cancel: Arc<AtomicBool>) -> Self {
+    fn new(
+        id: u64,
+        song: &Song,
+        quality: Quality,
+        preview_only: bool,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             id,
             mid: song.mid.clone(),
             name: song.name.clone(),
             artist: song.artist_str(),
+            requested_quality: quality,
+            requested_preview: preview_only,
             quality,
             status: JobStatus::Queued,
             downloaded: 0,
             total: 0,
             speed: 0.0,
             source: String::new(),
-            preview: false,
+            preview: preview_only,
             path: None,
             url: None,
             verified: None,
@@ -313,6 +334,23 @@ impl TuiJob {
         }
     }
 
+    fn eta_text(&self) -> Option<String> {
+        if self.status != JobStatus::Downloading || self.total <= self.downloaded || self.speed <= 1.0
+        {
+            return None;
+        }
+        let rem = (self.total - self.downloaded) as f64 / self.speed;
+        if !rem.is_finite() || rem > 3600.0 {
+            return None;
+        }
+        let secs = rem.ceil() as u64;
+        if secs < 60 {
+            Some(format!("{secs}s"))
+        } else {
+            Some(format!("{}:{:02}", secs / 60, secs % 60))
+        }
+    }
+
     fn push_message(&mut self, text: String) {
         if text.trim().is_empty() {
             return;
@@ -335,6 +373,15 @@ enum Popup {
     ConfirmQuit,
 }
 
+#[derive(Default, Copy, Clone)]
+struct LayoutAreas {
+    search: Rect,
+    results: Rect,
+    results_rows: Rect,
+    jobs: Rect,
+    jobs_inner: Rect,
+}
+
 // ==================== 输入框 ====================
 
 struct TextInput {
@@ -347,6 +394,11 @@ impl TextInput {
     fn new(text: String) -> Self {
         let cursor = text.len();
         Self { text, cursor }
+    }
+
+    fn set(&mut self, text: String) {
+        self.cursor = text.len();
+        self.text = text;
     }
 
     fn insert(&mut self, c: char) {
@@ -367,11 +419,7 @@ impl TextInput {
         if self.cursor == 0 {
             return;
         }
-        let prev = self.text[..self.cursor]
-            .char_indices()
-            .last()
-            .map(|(i, _)| i)
-            .unwrap_or(0);
+        let prev = self.previous_char_start();
         self.text.replace_range(prev..self.cursor, "");
         self.cursor = prev;
     }
@@ -414,7 +462,6 @@ impl TextInput {
     }
 
     fn word_backspace(&mut self) {
-        // 先删尾部空白，再删一个单词；与 shell/readline 的 Ctrl+W 一致。
         while self.cursor > 0 {
             let prev = self.previous_char_start();
             let ch = self.text[prev..self.cursor].chars().next().unwrap_or(' ');
@@ -453,6 +500,7 @@ struct JobRequest {
     artist: String,
     quality: Quality,
     preview_only: bool,
+    no_preview: bool,
     mirror: String,
     verify: bool,
     bridge: Option<String>,
@@ -470,8 +518,15 @@ enum WorkerCommand {
 }
 
 enum WorkerEvent {
-    SearchDone(Result<Vec<Song>, String>),
-    Job { id: u64, update: JobUpdate },
+    SearchDone {
+        page: usize,
+        keyword: String,
+        result: Result<Vec<Song>, String>,
+    },
+    Job {
+        id: u64,
+        update: JobUpdate,
+    },
 }
 
 enum JobUpdate {
@@ -521,8 +576,6 @@ fn spawn_worker(event_tx: Sender<WorkerEvent>, cmd_rx: Receiver<WorkerCommand>) 
         while let Ok(WorkerCommand::Job(req)) = cmd_rx.recv() {
             let id = req.id;
             let tx = event_tx.clone();
-            // 单个任务的 panic 不能带走整个队列；钩子会把详情写进
-            // ~/.cache/qqmusic-dl/tui-panic.log，不会撕坏终端。
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(req, &event_tx)));
             if result.is_err() {
@@ -552,7 +605,6 @@ fn run_job(req: JobRequest, event_tx: &Sender<WorkerEvent>) {
     });
 
     let outcome = (|| -> Result<flow::Outcome> {
-        // 每个任务开始时重新读登录态：入队后扫码登录/刷新 Cookie 能立即生效。
         let auth = if req.anon {
             Auth::anonymous()
         } else {
@@ -570,7 +622,7 @@ fn run_job(req: JobRequest, event_tx: &Sender<WorkerEvent>) {
             out: req.out.clone(),
             dry_run: false,
             preview_only: req.preview_only,
-            no_preview: false,
+            no_preview: req.no_preview,
             mirror: req.mirror.clone(),
             bridge: req.bridge.clone(),
             verify: req.verify,
@@ -595,10 +647,8 @@ fn run_job(req: JobRequest, event_tx: &Sender<WorkerEvent>) {
             flow::FlowEvent::Target { path, url } => send(JobUpdate::Path { path, url }),
             flow::FlowEvent::Progress { downloaded, total } => {
                 let speed = meter.update(downloaded);
-                // 每 64KB 一次回调；10MB/s 时约 160 次/秒，全部转发会让
-                // UI 事件队列和重绘压力过大。按 100ms 节流，末尾强制送一次。
                 let finished = total > 0 && downloaded >= total;
-                if last_progress.elapsed() >= Duration::from_millis(100) || finished {
+                if last_progress.elapsed() >= Duration::from_millis(90) || finished {
                     last_progress = Instant::now();
                     send(JobUpdate::Progress {
                         downloaded,
@@ -645,6 +695,10 @@ struct App {
     options: Options,
     auth: Auth,
     input: TextInput,
+    history: Vec<String>,
+    history_idx: Option<usize>,
+    last_query: String,
+    page: usize,
     focus: Focus,
     results: Vec<Song>,
     selected: HashSet<String>,
@@ -654,10 +708,13 @@ struct App {
     quality: Quality,
     mirror: String,
     preview_only: bool,
+    no_preview: bool,
+    verify: bool,
     searching: bool,
     toast: Option<Toast>,
     last_hint: String,
     popup: Option<Popup>,
+    areas: LayoutAreas,
     worker_tx: Sender<WorkerCommand>,
     event_tx: Sender<WorkerEvent>,
     event_rx: Receiver<WorkerEvent>,
@@ -673,10 +730,15 @@ impl App {
         spawn_worker(event_tx.clone(), worker_rx);
         let mirror = options.mirror.clone();
         let quality = options.quality;
+        let verify = options.verify;
         Ok(Self {
             options,
             auth,
             input: TextInput::new(String::new()),
+            history: Vec::new(),
+            history_idx: None,
+            last_query: String::new(),
+            page: 1,
             focus: Focus::Search,
             results: Vec::new(),
             selected: HashSet::new(),
@@ -686,10 +748,13 @@ impl App {
             quality,
             mirror,
             preview_only: false,
+            no_preview: false,
+            verify,
             searching: false,
             toast: None,
-            last_hint: "输入歌名或「歌名 歌手」，Enter 搜索".to_string(),
+            last_hint: "输入歌名、歌手或 QQ音乐链接，Enter 搜索 · 支持鼠标点击与滚轮".to_string(),
             popup: None,
+            areas: LayoutAreas::default(),
             worker_tx,
             event_tx,
             event_rx,
@@ -709,7 +774,7 @@ impl App {
             terminal.draw(|frame| self.draw(frame))?;
             self.spin = self.spin.wrapping_add(1);
 
-            if event::poll(Duration::from_millis(90))? {
+            if event::poll(Duration::from_millis(80))? {
                 match event::read()? {
                     Event::Key(key)
                         if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
@@ -720,6 +785,7 @@ impl App {
                             Action::Login(kind) => self.suspend_and_login(terminal, kind)?,
                         }
                     }
+                    Event::Mouse(mouse) => self.on_mouse(mouse),
                     Event::Paste(text) => self.on_paste(&text),
                     _ => {}
                 }
@@ -731,11 +797,17 @@ impl App {
     fn drain_events(&mut self) {
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
-                WorkerEvent::SearchDone(result) => {
+                WorkerEvent::SearchDone {
+                    page,
+                    keyword,
+                    result,
+                } => {
                     self.searching = false;
                     match result {
                         Ok(songs) => {
                             let count = songs.len();
+                            self.page = page;
+                            self.last_query = keyword;
                             let keep: HashSet<String> =
                                 songs.iter().map(|s| s.mid.clone()).collect();
                             self.selected.retain(|mid| keep.contains(mid));
@@ -746,7 +818,10 @@ impl App {
                             } else {
                                 self.table_state.select(Some(0));
                                 self.focus = Focus::Results;
-                                self.set_toast(ToastLevel::Ok, format!("找到 {count} 首"));
+                                self.set_toast(
+                                    ToastLevel::Ok,
+                                    format!("第 {page} 页 · 找到 {count} 首"),
+                                );
                             }
                         }
                         Err(e) => {
@@ -809,8 +884,6 @@ impl App {
                 } => {
                     job.status = JobStatus::Downloading;
                     job.downloaded = downloaded;
-                    // 服务端没给 Content-Length 时 total=0；不要覆盖 Resolved
-                    // 阶段已经拿到的 expected_size。
                     if total > 0 {
                         job.total = total;
                     }
@@ -883,7 +956,87 @@ impl App {
         });
     }
 
-    // ==================== 输入 ====================
+    // ==================== 鼠标交互 ====================
+
+    fn on_mouse(&mut self, mouse: MouseEvent) {
+        if self.popup.is_some() {
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right)) {
+                self.popup = None;
+            }
+            return;
+        }
+        let pos = Position::new(mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                if self.areas.jobs.contains(pos) {
+                    self.focus = Focus::Jobs;
+                    self.move_job(-1);
+                } else if self.areas.results.contains(pos) {
+                    self.focus = Focus::Results;
+                    self.move_result(-2);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if self.areas.jobs.contains(pos) {
+                    self.focus = Focus::Jobs;
+                    self.move_job(1);
+                } else if self.areas.results.contains(pos) {
+                    self.focus = Focus::Results;
+                    self.move_result(2);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.areas.search.contains(pos) {
+                    self.focus = Focus::Search;
+                } else if self.areas.results.contains(pos) {
+                    self.focus = Focus::Results;
+                    if self.areas.results_rows.contains(pos) && !self.results.is_empty() {
+                        // 表头占 1 行
+                        let rel = pos.y.saturating_sub(self.areas.results_rows.y);
+                        if rel >= 1 {
+                            let idx = self.table_state.offset() + (rel - 1) as usize;
+                            if idx < self.results.len() {
+                                let same = self.table_state.selected() == Some(idx);
+                                self.table_state.select(Some(idx));
+                                if same {
+                                    self.toggle_current();
+                                }
+                            }
+                        }
+                    }
+                } else if self.areas.jobs.contains(pos) {
+                    self.focus = Focus::Jobs;
+                    if self.areas.jobs_inner.contains(pos) && !self.jobs.is_empty() {
+                        // 每个队列项占 2 行
+                        let rel = pos.y.saturating_sub(self.areas.jobs_inner.y) as usize;
+                        let idx = self.job_state.offset() + (rel / 2);
+                        if idx < self.jobs.len() {
+                            self.job_state.select(Some(idx));
+                        }
+                    }
+                }
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                if self.areas.results_rows.contains(pos) && !self.results.is_empty() {
+                    self.focus = Focus::Results;
+                    let rel = pos.y.saturating_sub(self.areas.results_rows.y);
+                    if rel >= 1 {
+                        let idx = self.table_state.offset() + (rel - 1) as usize;
+                        if idx < self.results.len() {
+                            self.table_state.select(Some(idx));
+                            self.toggle_current();
+                        }
+                    }
+                } else if self.areas.jobs.contains(pos) && self.current_job().is_some() {
+                    self.focus = Focus::Jobs;
+                    self.popup = Some(Popup::JobDetail);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ==================== 键盘输入 ====================
 
     fn on_paste(&mut self, text: &str) {
         match &mut self.popup {
@@ -917,7 +1070,12 @@ impl App {
 
     fn on_search_key(&mut self, key: KeyEvent) -> Action {
         match key.code {
-            KeyCode::Enter => self.start_search(),
+            KeyCode::Enter => {
+                self.history_idx = None;
+                self.start_search(1);
+            }
+            KeyCode::Up => self.history_prev(),
+            KeyCode::Down => self.history_next(),
             KeyCode::Esc => self.focus = Focus::Results,
             KeyCode::Tab => self.focus = Focus::Results,
             KeyCode::BackTab => self.focus = Focus::Jobs,
@@ -926,13 +1084,21 @@ impl App {
             }
             KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => self.input.end(),
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.input.clear()
+                self.input.clear();
+                self.history_idx = None;
             }
             KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.input.word_backspace()
+                self.input.word_backspace();
+                self.history_idx = None;
             }
-            KeyCode::Backspace => self.input.backspace(),
-            KeyCode::Delete => self.input.delete(),
+            KeyCode::Backspace => {
+                self.input.backspace();
+                self.history_idx = None;
+            }
+            KeyCode::Delete => {
+                self.input.delete();
+                self.history_idx = None;
+            }
             KeyCode::Left => self.input.left(),
             KeyCode::Right => self.input.right(),
             KeyCode::Home => self.input.home(),
@@ -941,17 +1107,49 @@ impl App {
                 if !key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT) =>
             {
-                self.input.insert(c)
+                self.input.insert(c);
+                self.history_idx = None;
             }
             _ => {}
         }
         Action::None
     }
 
+    fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let next = match self.history_idx {
+            None => 0,
+            Some(i) => (i + 1).min(self.history.len() - 1),
+        };
+        self.history_idx = Some(next);
+        let q = self.history[next].clone();
+        self.input.set(q);
+    }
+
+    fn history_next(&mut self) {
+        let Some(i) = self.history_idx else {
+            return;
+        };
+        if i == 0 {
+            self.history_idx = None;
+            self.input.clear();
+        } else {
+            let next = i - 1;
+            self.history_idx = Some(next);
+            let q = self.history[next].clone();
+            self.input.set(q);
+        }
+    }
+
     fn on_global_key(&mut self, key: KeyEvent) -> Action {
         match key.code {
             KeyCode::Char('q') => return self.request_quit(),
             KeyCode::Char('?') => self.popup = Some(Popup::Help),
+            KeyCode::Char('1') => self.focus = Focus::Search,
+            KeyCode::Char('2') => self.focus = Focus::Results,
+            KeyCode::Char('3') => self.focus = Focus::Jobs,
             KeyCode::Char('L') => return self.start_login_popup(),
             KeyCode::Char('r') => self.refresh_auth(),
             KeyCode::Char('t') => {
@@ -970,9 +1168,31 @@ impl App {
                 self.set_toast(
                     ToastLevel::Info,
                     if self.preview_only {
-                        "仅下载官方 60 秒试听"
+                        "模式: 仅下载官方 60 秒试听"
                     } else {
-                        "下载整曲（失败时自动回落试听）"
+                        "模式: 下载整曲"
+                    },
+                );
+            }
+            KeyCode::Char('V') => {
+                self.verify = !self.verify;
+                self.set_toast(
+                    ToastLevel::Info,
+                    if self.verify {
+                        "时长校验: 已开启"
+                    } else {
+                        "时长校验: 已关闭"
+                    },
+                );
+            }
+            KeyCode::Char('f') => {
+                self.no_preview = !self.no_preview;
+                self.set_toast(
+                    ToastLevel::Info,
+                    if self.no_preview {
+                        "整曲失败时: 不回落 60s 试听"
+                    } else {
+                        "整曲失败时: 自动回落 60s 试听"
                     },
                 );
             }
@@ -998,12 +1218,23 @@ impl App {
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => self.move_result(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_result(1),
+            KeyCode::Right | KeyCode::Char('l') => self.focus = Focus::Jobs,
             KeyCode::PageUp => self.move_result(-10),
             KeyCode::PageDown => self.move_result(10),
             KeyCode::Home | KeyCode::Char('g') => self.select_result(0),
             KeyCode::End | KeyCode::Char('G') => {
                 if !self.results.is_empty() {
                     self.select_result(self.results.len() - 1);
+                }
+            }
+            KeyCode::Char('[') => {
+                if self.page > 1 && !self.last_query.is_empty() {
+                    self.start_search_for(self.last_query.clone(), self.page - 1);
+                }
+            }
+            KeyCode::Char(']') => {
+                if self.results.len() >= PAGE_SIZE && !self.last_query.is_empty() {
+                    self.start_search_for(self.last_query.clone(), self.page + 1);
                 }
             }
             KeyCode::Char(' ') => self.toggle_current(),
@@ -1016,24 +1247,15 @@ impl App {
 
     fn on_jobs_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                let i = self.job_state.selected().unwrap_or(0);
-                if !self.jobs.is_empty() {
-                    self.job_state.select(Some(i.saturating_sub(1)));
-                }
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                let i = self.job_state.selected().unwrap_or(0);
-                if i + 1 < self.jobs.len() {
-                    self.job_state.select(Some(i + 1));
-                }
-            }
-            KeyCode::Char('g') => {
+            KeyCode::Up | KeyCode::Char('k') => self.move_job(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_job(1),
+            KeyCode::Left | KeyCode::Char('h') => self.focus = Focus::Results,
+            KeyCode::Home | KeyCode::Char('g') => {
                 if !self.jobs.is_empty() {
                     self.job_state.select(Some(0));
                 }
             }
-            KeyCode::Char('G') => {
+            KeyCode::End | KeyCode::Char('G') => {
                 if !self.jobs.is_empty() {
                     self.job_state.select(Some(self.jobs.len() - 1));
                 }
@@ -1044,6 +1266,7 @@ impl App {
                 }
             }
             KeyCode::Char('x') => self.cancel_current_job(),
+            KeyCode::Char('R') => self.retry_current_job(),
             KeyCode::Char('p') => self.play_current_job(),
             KeyCode::Char('c') => self.clear_finished_jobs(),
             _ => {}
@@ -1051,7 +1274,6 @@ impl App {
     }
 
     fn on_popup_key(&mut self, key: KeyEvent) -> Action {
-        // 先 take 出来，避免在 &mut self.popup 借用期间再调用 self 的其它方法。
         let Some(popup) = self.popup.take() else {
             return Action::None;
         };
@@ -1148,6 +1370,10 @@ impl App {
                     }
                     KeyCode::Char('p') => self.play_current_job(),
                     KeyCode::Char('o') => self.open_current_job_dir(),
+                    KeyCode::Char('R') => {
+                        self.retry_current_job();
+                        return Action::None;
+                    }
                     _ => {}
                 }
                 self.popup = Some(Popup::JobDetail);
@@ -1166,37 +1392,78 @@ impl App {
 
     // ==================== 动作 ====================
 
-    fn start_search(&mut self) {
+    fn start_search(&mut self, page: usize) {
         let keyword = self.input.text.trim().to_string();
         if keyword.is_empty() {
-            self.set_toast(ToastLevel::Warn, "请输入歌名或歌手");
+            self.set_toast(ToastLevel::Warn, "请输入歌名、歌手或 QQ音乐链接");
             return;
         }
+        // 支持直接粘贴 QQ 音乐歌曲链接，立即加入队列
+        if keyword.contains("/songDetail/") || keyword.contains("songmid=") {
+            let mid = util::parse_mid(&keyword);
+            if !mid.is_empty() && mid.chars().all(|c| c.is_ascii_alphanumeric()) {
+                let placeholder = Song {
+                    mid: mid.clone(),
+                    media_mid: mid.clone(),
+                    name: mid.clone(),
+                    artists: Vec::new(),
+                    album: String::new(),
+                    album_mid: String::new(),
+                    duration: 0,
+                    size_128: 0,
+                    size_320: 0,
+                    size_flac: 0,
+                    preview_size: 0,
+                };
+                self.push_history(&keyword);
+                self.enqueue_song(&placeholder, self.quality, self.preview_only);
+                self.focus = Focus::Jobs;
+                self.set_toast(ToastLevel::Ok, format!("检测到歌曲链接，已入队: {mid}"));
+                return;
+            }
+        }
+        self.push_history(&keyword);
+        self.start_search_for(keyword, page);
+    }
+
+    fn push_history(&mut self, keyword: &str) {
+        self.history.retain(|h| h != keyword);
+        self.history.insert(0, keyword.to_string());
+        if self.history.len() > 25 {
+            self.history.truncate(25);
+        }
+    }
+
+    fn start_search_for(&mut self, keyword: String, page: usize) {
         if self.searching {
             return;
         }
         self.searching = true;
-        self.set_toast(ToastLevel::Info, "正在搜索…");
+        self.set_toast(ToastLevel::Info, format!("正在搜索第 {page} 页…"));
         let tx = self.event_sender();
         let auth = self.auth.clone();
         let proxy = self.options.proxy.clone();
         let insecure = self.options.insecure;
+        let kw_clone = keyword.clone();
         thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let client = QqClient::new(auth, proxy.as_deref(), insecure)?;
-                client.search(&keyword, 20)
+                client.search_page(&keyword, PAGE_SIZE, page)
             }));
             let result = match result {
                 Ok(Ok(songs)) => Ok(songs),
                 Ok(Err(e)) => Err(format!("{e:#}")),
                 Err(_) => Err("搜索线程异常退出".to_string()),
             };
-            let _ = tx.send(WorkerEvent::SearchDone(result));
+            let _ = tx.send(WorkerEvent::SearchDone {
+                page,
+                keyword: kw_clone,
+                result,
+            });
         });
     }
 
     fn event_sender(&self) -> Sender<WorkerEvent> {
-        // App 与下载 worker 各持一个发送端；搜索短线程再克隆一份。
         self.event_tx.clone()
     }
 
@@ -1258,11 +1525,8 @@ impl App {
             proxy: self.options.proxy.clone(),
             insecure: self.options.insecure,
         };
-        // 挂起期间处于 cooked mode，终端已经恢复；让 SIGTERM/SIGHUP 回到默认行为，
-        // 避免登录等待扫码时进程对 kill 无响应（最多 180 秒）。
         #[cfg(unix)]
         unsafe {
-            // cooked mode 下 Ctrl+C 必须能立刻终止登录；恢复 TUI 后再装回处理函数。
             for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {
                 libc::signal(sig, libc::SIG_DFL);
             }
@@ -1281,8 +1545,6 @@ impl App {
 
         match result {
             Ok(auth) => {
-                // login() 固定写默认路径；使用 --cookie-file 时同步一份到用户指定位置，
-                // 否则刷新登录态会读回旧 Cookie。
                 let extra = if let Some(path) = &self.options.cookie_file {
                     match write_cookie_file(path, &auth.cookie) {
                         Ok(()) => Some(format!("已写入 {}", path.display())),
@@ -1337,6 +1599,15 @@ impl App {
         self.table_state.select(Some(next as usize));
     }
 
+    fn move_job(&mut self, delta: isize) {
+        if self.jobs.is_empty() {
+            return;
+        }
+        let current = self.job_state.selected().unwrap_or(0) as isize;
+        let next = (current + delta).clamp(0, self.jobs.len() as isize - 1);
+        self.job_state.select(Some(next as usize));
+    }
+
     fn select_result(&mut self, index: usize) {
         if self.results.is_empty() {
             self.table_state.select(None);
@@ -1370,6 +1641,39 @@ impl App {
         }
     }
 
+    fn enqueue_song(&mut self, song: &Song, quality: Quality, preview_only: bool) -> bool {
+        let id = self.next_job_id;
+        self.next_job_id += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = TuiJob::new(id, song, quality, preview_only, cancel.clone());
+        self.jobs.insert(0, job);
+        let request = JobRequest {
+            id,
+            mid: song.mid.clone(),
+            name: song.name.clone(),
+            artist: song.artist_str(),
+            quality,
+            preview_only,
+            no_preview: self.no_preview,
+            mirror: self.mirror.clone(),
+            verify: self.verify,
+            bridge: self.options.bridge.clone(),
+            anon: self.options.anon,
+            cookie: self.options.cookie.clone(),
+            cookie_file: self.options.cookie_file.clone(),
+            proxy: self.options.proxy.clone(),
+            insecure: self.options.insecure,
+            out: self.options.out.clone(),
+            cancel,
+        };
+        if self.worker_tx.send(WorkerCommand::Job(request)).is_err() {
+            self.set_toast(ToastLevel::Err, "下载 worker 已退出");
+            return false;
+        }
+        self.job_state.select(Some(0));
+        true
+    }
+
     fn enqueue_downloads(&mut self) {
         let indices: Vec<usize> = if !self.selected.is_empty() {
             self.results
@@ -1389,51 +1693,56 @@ impl App {
         }
 
         let mut count = 0;
-        for index in indices {
-            let Some(song) = self.results.get(index).cloned() else {
-                continue;
-            };
-            let id = self.next_job_id;
-            self.next_job_id += 1;
-            let cancel = Arc::new(AtomicBool::new(false));
-            let job = TuiJob::new(id, &song, self.quality, cancel.clone());
-            // 队列按「最新在前」存储，与 draw_jobs 的显示顺序一致；
-            // current_job() 用 ListState 的索引直接取，避免动作作用到别的任务上。
-            self.jobs.insert(0, job);
-            let request = JobRequest {
-                id,
-                mid: song.mid.clone(),
-                name: song.name.clone(),
-                artist: song.artist_str(),
-                quality: self.quality,
-                preview_only: self.preview_only,
-                mirror: self.mirror.clone(),
-                verify: self.options.verify,
-                bridge: self.options.bridge.clone(),
-                anon: self.options.anon,
-                cookie: self.options.cookie.clone(),
-                cookie_file: self.options.cookie_file.clone(),
-                proxy: self.options.proxy.clone(),
-                insecure: self.options.insecure,
-                out: self.options.out.clone(),
-                cancel,
-            };
-            if self.worker_tx.send(WorkerCommand::Job(request)).is_err() {
-                self.set_toast(ToastLevel::Err, "下载 worker 已退出");
+        let songs: Vec<Song> = indices
+            .into_iter()
+            .filter_map(|i| self.results.get(i).cloned())
+            .collect();
+        for song in songs {
+            if !self.enqueue_song(&song, self.quality, self.preview_only) {
                 break;
             }
             count += 1;
         }
 
         self.selected.clear();
-        if !self.jobs.is_empty() {
-            self.job_state.select(Some(0));
-        }
         if count > 0 {
             self.set_toast(
                 ToastLevel::Ok,
                 format!("已加入队列: {count} 首（{}）", self.quality.label()),
             );
+        }
+    }
+
+    fn retry_current_job(&mut self) {
+        let Some(job) = self.current_job() else {
+            return;
+        };
+        if !matches!(job.status, JobStatus::Failed | JobStatus::Cancelled) {
+            self.set_toast(ToastLevel::Warn, "只有失败或已取消的任务可以重试");
+            return;
+        }
+        let song = Song {
+            mid: job.mid.clone(),
+            media_mid: job.mid.clone(),
+            name: job.name.clone(),
+            artists: if job.artist.is_empty() {
+                Vec::new()
+            } else {
+                job.artist.split('/').map(str::to_string).collect()
+            },
+            album: String::new(),
+            album_mid: String::new(),
+            duration: 0,
+            size_128: 0,
+            size_320: 0,
+            size_flac: 0,
+            preview_size: 0,
+        };
+        let q = job.requested_quality;
+        let p = job.requested_preview;
+        let name = job.name.clone();
+        if self.enqueue_song(&song, q, p) {
+            self.set_toast(ToastLevel::Ok, format!("已重新入队: {name}（{}）", q.label()));
         }
     }
 
@@ -1516,8 +1825,7 @@ impl App {
 
     fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
-        // 固定深色底：否则在浅色终端里，白色/默认前景会与终端背景撞色。
-        fill_bg(frame, area);
+        fill_bg(frame, area, BG);
         if area.width < 52 || area.height < 16 {
             let msg = Paragraph::new(vec![
                 Line::from(Span::styled(
@@ -1535,36 +1843,44 @@ impl App {
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(FG_DIM)),
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(BORDER_IDLE)),
             );
             frame.render_widget(msg, area);
             return;
         }
 
         let [header, input, main, status, footer] = Layout::vertical([
-            Constraint::Length(1),
+            Constraint::Length(2),
             Constraint::Length(3),
             Constraint::Min(6),
             Constraint::Length(1),
-            Constraint::Length(2),
+            Constraint::Length(1),
         ])
         .areas(area);
 
+        self.areas.search = input;
         self.draw_header(frame, header);
         self.draw_input(frame, input);
-        if area.width >= 100 {
+
+        if area.width >= 102 {
             let [left, right] =
                 Layout::horizontal([Constraint::Percentage(60), Constraint::Percentage(40)])
                     .areas(main);
+            self.areas.results = left;
+            self.areas.jobs = right;
             self.draw_results(frame, left);
             self.draw_jobs(frame, right);
         } else {
             let [top, bottom] =
                 Layout::vertical([Constraint::Percentage(56), Constraint::Percentage(44)])
                     .areas(main);
+            self.areas.results = top;
+            self.areas.jobs = bottom;
             self.draw_results(frame, top);
             self.draw_jobs(frame, bottom);
         }
+
         self.draw_status(frame, status);
         self.draw_footer(frame, footer);
 
@@ -1579,57 +1895,132 @@ impl App {
     }
 
     fn draw_header(&self, frame: &mut Frame, area: Rect) {
-        let [left, right] =
-            Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)])
-                .areas(area);
+        fill_bg(frame, area, BG_HEADER);
+        let [row1, row2] =
+            Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
 
-        let auth = if self.auth.logged_in {
+        let [left1, right1] =
+            Layout::horizontal([Constraint::Percentage(65), Constraint::Percentage(35)])
+                .areas(row1);
+
+        let mut brand_spans = vec![
             Span::styled(
-                format!("已登录 {}", util::mask(&self.auth.uin)),
-                Style::default().fg(ACCENT),
-            )
-        } else {
-            Span::styled("匿名", Style::default().fg(FG_WARN))
-        };
-        let mut spans = vec![
-            Span::styled(
-                "♫ qqmusic-dl",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                " ♫ qqmusic-dl ",
+                Style::default()
+                    .fg(Color::Rgb(8, 22, 16))
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("  ", Style::default()),
-            auth,
-            Span::styled("  ·  ", Style::default().fg(FG_DIM)),
-            Span::styled(self.quality.label(), Style::default().fg(Color::Cyan)),
-            Span::styled("  ·  镜像 ", Style::default().fg(FG_DIM)),
-            Span::styled(self.mirror.clone(), Style::default().fg(Color::Cyan)),
+            Span::raw(" "),
         ];
+        if self.auth.logged_in {
+            brand_spans.push(pill(
+                &format!("● 已登录 {}", util::mask(&self.auth.uin)),
+                ACCENT_BRIGHT,
+                BG_PILL,
+            ));
+        } else {
+            brand_spans.push(pill("○ 匿名模式", FG_WARN, BG_PILL));
+        }
+        brand_spans.push(Span::raw(" "));
+        let q_color = match self.quality {
+            Quality::Flac => FG_FLAC,
+            Quality::Mp3_320 => ACCENT_BRIGHT,
+            Quality::Mp3_128 => FG_CYAN,
+        };
+        brand_spans.push(pill(self.quality.label(), q_color, BG_PILL));
+        brand_spans.push(Span::raw(" "));
+        brand_spans.push(pill(&format!("镜像:{}", self.mirror), FG_CYAN, BG_PILL));
+
         if self.preview_only {
-            spans.push(Span::styled("  ·  试听", Style::default().fg(FG_WARN)));
+            brand_spans.push(Span::raw(" "));
+            brand_spans.push(pill("仅60s试听", FG_WARN, BG_PILL));
+        } else if self.no_preview {
+            brand_spans.push(Span::raw(" "));
+            brand_spans.push(pill("禁回落试听", FG_DIM, BG_PILL));
+        }
+        if !self.verify {
+            brand_spans.push(Span::raw(" "));
+            brand_spans.push(pill("免校验", FG_DIM, BG_PILL));
         }
         if self.options.bridge.is_some() {
-            spans.push(Span::styled(
-                "  ·  票据桥",
-                Style::default().fg(Color::Cyan),
-            ));
+            brand_spans.push(Span::raw(" "));
+            brand_spans.push(pill("票据桥", FG_FLAC, BG_PILL));
         }
         if self.searching || self.jobs.iter().any(|j| j.status.is_active()) {
-            spans.push(Span::styled("  ", Style::default()));
-            spans.push(Span::styled(
-                SPINNER[self.spin % SPINNER.len()],
-                Style::default().fg(ACCENT),
+            brand_spans.push(Span::styled(
+                format!("  {}", SPINNER[self.spin % SPINNER.len()]),
+                Style::default().fg(ACCENT_BRIGHT),
             ));
         }
-        frame.render_widget(Paragraph::new(Line::from(spans)), left);
+        frame.render_widget(Paragraph::new(Line::from(brand_spans)), left1);
 
         let dir = self.options.out.display().to_string();
-        let dir = shorten_left(&dir, right.width.saturating_sub(3) as usize);
+        let dir = shorten_left(&dir, right1.width.saturating_sub(6) as usize);
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                format!("目录 {}", dir),
-                Style::default().fg(FG_DIM),
-            )))
+            Paragraph::new(Line::from(vec![
+                Span::styled("目录 ", Style::default().fg(FG_DIM)),
+                Span::styled(format!("{dir} "), Style::default().fg(FG_SOFT)),
+            ]))
             .alignment(Alignment::Right),
-            right,
+            right1,
+        );
+
+        // 第二行：精致分隔线 + 区域焦点标签
+        let active = self.jobs.iter().filter(|j| j.status.is_active()).count();
+        let done = self
+            .jobs
+            .iter()
+            .filter(|j| j.status == JobStatus::Done)
+            .count();
+        let mut tab_spans = vec![Span::raw(" ")];
+        for (idx, (f, label)) in [
+            (Focus::Search, "1 搜索"),
+            (Focus::Results, "2 结果"),
+            (Focus::Jobs, "3 队列"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            if idx > 0 {
+                tab_spans.push(Span::styled(" · ", Style::default().fg(BORDER_IDLE)));
+            }
+            if self.focus == *f {
+                tab_spans.push(Span::styled(
+                    format!("▸ {label}"),
+                    Style::default()
+                        .fg(ACCENT_BRIGHT)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                tab_spans.push(Span::styled(*label, Style::default().fg(FG_DIM)));
+            }
+        }
+        let [left2, right2] =
+            Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
+                .areas(row2);
+        frame.render_widget(Paragraph::new(Line::from(tab_spans)), left2);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    format!("已选 {}  ", self.selected.len()),
+                    Style::default().fg(if self.selected.is_empty() {
+                        FG_DIM
+                    } else {
+                        ACCENT_BRIGHT
+                    }),
+                ),
+                Span::styled(
+                    format!("进行中 {active}  "),
+                    Style::default().fg(if active > 0 { FG_CYAN } else { FG_DIM }),
+                ),
+                Span::styled(
+                    format!("完成 {done} "),
+                    Style::default().fg(if done > 0 { ACCENT } else { FG_DIM }),
+                ),
+            ]))
+            .alignment(Alignment::Right),
+            right2,
         );
     }
 
@@ -1637,20 +2028,26 @@ impl App {
         let focused = self.focus == Focus::Search;
         let block = Block::default()
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .style(Style::default().bg(BG_SURFACE))
             .border_style(if focused {
                 Style::default().fg(ACCENT)
             } else {
-                Style::default().fg(ACCENT_DIM)
+                Style::default().fg(BORDER_IDLE)
             })
             .title(Line::from(vec![
                 Span::styled(
-                    " 搜索 ",
+                    " ⌕ 搜索 ",
                     Style::default()
-                        .fg(if focused { ACCENT } else { FG_DIM })
+                        .fg(if focused { ACCENT_BRIGHT } else { FG_SOFT })
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    if focused { "Enter 搜索" } else { "/ 聚焦" },
+                    if focused {
+                        "Enter 搜索 · ↑↓ 历史 · Esc 离开 "
+                    } else {
+                        "/ 聚焦 "
+                    },
                     Style::default().fg(FG_DIM),
                 ),
             ]));
@@ -1664,12 +2061,12 @@ impl App {
         if self.input.text.is_empty() {
             frame.render_widget(
                 Paragraph::new(Span::styled(
-                    "输入歌名 / 歌手，例如「晴天 周杰伦」",
+                    "输入歌名 / 歌手，或粘贴 QQ音乐链接（如 晴天 周杰伦）",
                     Style::default().fg(FG_DIM),
                 )),
                 inner,
             );
-            if focused {
+            if focused && self.popup.is_none() {
                 frame.set_cursor_position((inner.x, inner.y));
             }
             return;
@@ -1682,7 +2079,7 @@ impl App {
             Paragraph::new(visible).style(Style::default().fg(FG)),
             inner,
         );
-        if focused {
+        if focused && self.popup.is_none() {
             let x = inner.x + (cursor_cols - scroll).min(width.saturating_sub(1)) as u16;
             frame.set_cursor_position((x, inner.y));
         }
@@ -1691,12 +2088,22 @@ impl App {
     fn draw_results(&mut self, frame: &mut Frame, area: Rect) {
         let focused = self.focus == Focus::Results;
         let title = if self.searching {
-            format!(" 搜索结果  搜索中{} ", SPINNER[self.spin % SPINNER.len()])
+            format!(
+                " 搜索结果  {} 搜索中… ",
+                SPINNER[self.spin % SPINNER.len()]
+            )
+        } else if self.results.is_empty() {
+            " 搜索结果 ".to_string()
         } else if self.selected.is_empty() {
-            format!(" 搜索结果 · {} 首 ", self.results.len())
+            format!(
+                " 搜索结果 · 第 {} 页 · {} 首 ",
+                self.page,
+                self.results.len()
+            )
         } else {
             format!(
-                " 搜索结果 · {} 首 · 已选 {} ",
+                " 搜索结果 · 第 {} 页 · {} 首 · 已选 {} ",
+                self.page,
                 self.results.len(),
                 self.selected.len()
             )
@@ -1706,14 +2113,37 @@ impl App {
         frame.render_widget(block, area);
 
         if self.results.is_empty() {
-            let hint = if self.searching {
-                "正在搜索…"
+            self.areas.results_rows = Rect::default();
+            let lines = if self.searching {
+                vec![
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        format!("{} 正在向曲库检索…", SPINNER[self.spin % SPINNER.len()]),
+                        Style::default().fg(ACCENT_BRIGHT),
+                    )),
+                ]
             } else {
-                "还没有结果\n\n输入关键词后按 Enter；结果里 Space 选择、d 下载"
+                vec![
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "♪  探索与发现音乐",
+                        Style::default()
+                            .fg(FG_SOFT)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "在上方搜索框输入歌名或「歌名 歌手」按 Enter",
+                        Style::default().fg(FG_DIM),
+                    )),
+                    Line::from(Span::styled(
+                        "支持 Space 多选 · a 全选 · d/Enter 入队 · [ ] 翻页",
+                        Style::default().fg(FG_DIM),
+                    )),
+                ]
             };
             frame.render_widget(
-                Paragraph::new(hint)
-                    .style(Style::default().fg(FG_DIM))
+                Paragraph::new(lines)
                     .alignment(Alignment::Center)
                     .wrap(Wrap { trim: true }),
                 inner,
@@ -1721,21 +2151,31 @@ impl App {
             return;
         }
 
-        let show_album = inner.width >= 90;
-        let show_id = inner.width >= 72;
+        // 底部留 1 行做当前光标歌曲详情摘要条
+        let (table_area, info_area) = if inner.height >= 5 {
+            let [t, info] =
+                Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(inner);
+            (t, Some(info))
+        } else {
+            (inner, None)
+        };
+        self.areas.results_rows = table_area;
+
+        let show_album = table_area.width >= 82;
+        let show_id = table_area.width >= 68;
         let mut widths = vec![
+            Constraint::Length(2),
             Constraint::Length(3),
-            Constraint::Length(4),
-            Constraint::Min(12),
-            Constraint::Length(if inner.width >= 80 { 14 } else { 10 }),
+            Constraint::Min(14),
+            Constraint::Length(if table_area.width >= 76 { 14 } else { 10 }),
         ];
         if show_album {
-            widths.push(Constraint::Length(16));
-        }
-        widths.push(Constraint::Length(6));
-        widths.push(Constraint::Length(14));
-        if show_id {
             widths.push(Constraint::Length(15));
+        }
+        widths.push(Constraint::Length(5));
+        widths.push(Constraint::Length(6));
+        if show_id {
+            widths.push(Constraint::Length(14));
         }
 
         let mut header_cells = vec!["", "#", "歌名", "歌手"];
@@ -1743,12 +2183,17 @@ impl App {
             header_cells.push("专辑");
         }
         header_cells.push("时长");
-        header_cells.push("音质");
+        header_cells.push("最高");
         if show_id {
             header_cells.push("歌曲ID");
         }
         let header = Row::new(header_cells)
-            .style(Style::default().fg(FG_DIM).add_modifier(Modifier::BOLD))
+            .style(
+                Style::default()
+                    .fg(FG_DIM)
+                    .bg(BG_HEADER)
+                    .add_modifier(Modifier::BOLD),
+            )
             .height(1);
 
         let rows: Vec<Row> = self
@@ -1758,35 +2203,42 @@ impl App {
             .map(|(i, s)| {
                 let selected = self.selected.contains(&s.mid);
                 let mut cells = vec![
-                    ratatui::widgets::Cell::from(if selected { "●" } else { "○" })
-                        .style(Style::default().fg(if selected { ACCENT } else { FG_DIM })),
-                    ratatui::widgets::Cell::from((i + 1).to_string()),
+                    ratatui::widgets::Cell::from(if selected { "◉" } else { "○" })
+                        .style(Style::default().fg(if selected { ACCENT_BRIGHT } else { FG_DIM })),
+                    ratatui::widgets::Cell::from(format!("{:>2}", i + 1))
+                        .style(Style::default().fg(FG_DIM)),
                     ratatui::widgets::Cell::from(s.name.clone()),
-                    ratatui::widgets::Cell::from(s.artist_str()),
+                    ratatui::widgets::Cell::from(s.artist_str())
+                        .style(Style::default().fg(FG_SOFT)),
                 ];
                 if show_album {
-                    cells.push(ratatui::widgets::Cell::from(s.album.clone()));
+                    cells.push(
+                        ratatui::widgets::Cell::from(s.album.clone())
+                            .style(Style::default().fg(FG_DIM)),
+                    );
                 }
-                cells.push(ratatui::widgets::Cell::from(s.duration_str()));
-                let q = s.quality_flags();
-                let q_style = if q.contains("FLAC") {
-                    Style::default().fg(Color::Magenta)
-                } else if q.contains("320") {
-                    Style::default().fg(ACCENT)
-                } else if q == "-" {
-                    Style::default().fg(FG_DIM)
-                } else {
-                    Style::default().fg(Color::Cyan)
-                };
-                cells.push(ratatui::widgets::Cell::from(q).style(q_style));
+                cells.push(
+                    ratatui::widgets::Cell::from(s.duration_str())
+                        .style(Style::default().fg(FG_DIM)),
+                );
+                let (badge, b_style) = best_quality_badge(s);
+                cells.push(ratatui::widgets::Cell::from(badge).style(b_style));
                 if show_id {
                     cells.push(
                         ratatui::widgets::Cell::from(s.mid.clone())
                             .style(Style::default().fg(FG_DIM)),
                     );
                 }
-                let row = Row::new(cells);
-                row.style(Style::default().fg(if selected { ACCENT } else { FG }))
+                let base_bg = if selected {
+                    Color::Rgb(19, 39, 31)
+                } else {
+                    BG_SURFACE
+                };
+                Row::new(cells).style(
+                    Style::default()
+                        .fg(if selected { ACCENT_BRIGHT } else { FG })
+                        .bg(base_bg),
+                )
             })
             .collect();
 
@@ -1796,53 +2248,131 @@ impl App {
             .row_highlight_style(
                 Style::default()
                     .bg(BG_SELECTED)
-                    .fg(FG)
+                    .fg(Color::White)
                     .add_modifier(Modifier::BOLD),
             )
-            .highlight_symbol("› ");
-        frame.render_stateful_widget(table, inner, &mut self.table_state);
+            .highlight_symbol("▸ ");
+        frame.render_stateful_widget(table, table_area, &mut self.table_state);
+
+        // 右侧滚动条
+        let mut sb_state = ScrollbarState::new(self.results.len())
+            .position(self.table_state.selected().unwrap_or(0));
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .thumb_symbol("┃")
+                .track_symbol(Some("│"))
+                .style(Style::default().fg(BORDER_IDLE))
+                .thumb_style(Style::default().fg(if focused { ACCENT } else { ACCENT_DIM })),
+            area.inner(Margin {
+                vertical: 1,
+                horizontal: 0,
+            }),
+            &mut sb_state,
+        );
+
+        // 光标行歌曲音质体积详情条
+        if let (Some(info_rect), Some(idx)) = (info_area, self.table_state.selected()) {
+            if let Some(song) = self.results.get(idx) {
+                let mut sizes = Vec::new();
+                if song.size_128 > 0 {
+                    sizes.push(format!("128k:{}", util::human_bytes(song.size_128)));
+                }
+                if song.size_320 > 0 {
+                    sizes.push(format!("320k:{}", util::human_bytes(song.size_320)));
+                }
+                if song.size_flac > 0 {
+                    sizes.push(format!("FLAC:{}", util::human_bytes(song.size_flac)));
+                }
+                let size_str = if sizes.is_empty() {
+                    "入队时探测体积".to_string()
+                } else {
+                    sizes.join(" · ")
+                };
+                let album = if song.album.is_empty() {
+                    "-".to_string()
+                } else {
+                    song.album.clone()
+                };
+                let summary = format!(" 专辑: {album}  |  {size_str}");
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        shorten_right(&summary, info_rect.width as usize),
+                        Style::default().fg(FG_DIM).bg(BG_HEADER),
+                    ))
+                    .style(Style::default().bg(BG_HEADER)),
+                    info_rect,
+                );
+            }
+        }
     }
 
     fn draw_jobs(&mut self, frame: &mut Frame, area: Rect) {
         let focused = self.focus == Focus::Jobs;
         let active = self.jobs.iter().filter(|j| j.status.is_active()).count();
+        let failed = self
+            .jobs
+            .iter()
+            .filter(|j| j.status == JobStatus::Failed)
+            .count();
         let title = if active > 0 {
-            format!(" 下载队列 · {} 个 · {} 进行中 ", self.jobs.len(), active)
+            format!(
+                " 下载队列 · {} 进行中 / 共 {} ",
+                active,
+                self.jobs.len()
+            )
+        } else if failed > 0 {
+            format!(" 下载队列 · 共 {} · {} 失败 ", self.jobs.len(), failed)
         } else {
             format!(" 下载队列 · {} 个 ", self.jobs.len())
         };
         let block = panel_block(title, focused);
         let inner = block.inner(area);
+        self.areas.jobs_inner = inner;
         frame.render_widget(block, area);
 
         if self.jobs.is_empty() {
             frame.render_widget(
-                Paragraph::new("队列为空\n\n在搜索结果里按 d 或 Enter 加入下载")
-                    .style(Style::default().fg(FG_DIM))
-                    .alignment(Alignment::Center)
-                    .wrap(Wrap { trim: true }),
+                Paragraph::new(vec![
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "队列是空的",
+                        Style::default().fg(FG_SOFT).add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "在搜索结果里按 d 或 Enter 入队",
+                        Style::default().fg(FG_DIM),
+                    )),
+                    Line::from(Span::styled(
+                        "支持断点续传 · 完成后按 p 播放",
+                        Style::default().fg(FG_DIM),
+                    )),
+                ])
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: true }),
                 inner,
             );
             return;
         }
 
+        let bar_width = (inner.width as usize).saturating_sub(36).clamp(8, 18);
         let items: Vec<ListItem> = self
             .jobs
             .iter()
             .map(|job| {
                 let (icon, color) = match job.status {
-                    JobStatus::Queued => ("○", FG_DIM),
-                    JobStatus::Resolving => (SPINNER[self.spin % SPINNER.len()], Color::Cyan),
-                    JobStatus::Downloading => (SPINNER[self.spin % SPINNER.len()], ACCENT),
-                    JobStatus::Verifying => (SPINNER[self.spin % SPINNER.len()], Color::Cyan),
-                    JobStatus::Done => ("✓", ACCENT),
+                    JobStatus::Queued => ("◌", FG_DIM),
+                    JobStatus::Resolving => (SPINNER[self.spin % SPINNER.len()], FG_CYAN),
+                    JobStatus::Downloading => (SPINNER[self.spin % SPINNER.len()], ACCENT_BRIGHT),
+                    JobStatus::Verifying => (SPINNER[self.spin % SPINNER.len()], FG_CYAN),
+                    JobStatus::Done => ("✓", ACCENT_BRIGHT),
                     JobStatus::Failed => ("✗", FG_ERR),
                     JobStatus::Cancelled => ("⊘", FG_WARN),
                 };
                 let quality = job.quality.label();
                 let mut line1 = vec![
                     Span::styled(format!("{icon} "), Style::default().fg(color)),
-                    Span::styled(format!("{:02}  ", job.id), Style::default().fg(FG_DIM)),
+                    Span::styled(format!("#{:02} ", job.id), Style::default().fg(FG_DIM)),
                     Span::styled(
                         job.display_name(),
                         Style::default()
@@ -1856,8 +2386,8 @@ impl App {
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        format!("  [{quality}]{}", if job.preview { " 试听" } else { "" }),
-                        Style::default().fg(FG_DIM),
+                        format!("  {quality}{}", if job.preview { " 试听" } else { "" }),
+                        Style::default().fg(if job.preview { FG_WARN } else { FG_DIM }),
                     ),
                 ];
                 if job.status == JobStatus::Done {
@@ -1868,7 +2398,7 @@ impl App {
                         ));
                     }
                 }
-                let line2 = job_detail_line(job);
+                let line2 = job_detail_line(job, bar_width);
                 ListItem::new(vec![Line::from(line1), line2])
             })
             .collect();
@@ -1877,87 +2407,123 @@ impl App {
             .highlight_style(Style::default().bg(BG_SELECTED))
             .highlight_symbol("▌ ");
         frame.render_stateful_widget(list, inner, &mut self.job_state);
+
+        let mut sb_state = ScrollbarState::new(self.jobs.len())
+            .position(self.job_state.selected().unwrap_or(0));
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .thumb_symbol("┃")
+                .track_symbol(Some("│"))
+                .style(Style::default().fg(BORDER_IDLE))
+                .thumb_style(Style::default().fg(if focused { ACCENT } else { ACCENT_DIM })),
+            area.inner(Margin {
+                vertical: 1,
+                horizontal: 0,
+            }),
+            &mut sb_state,
+        );
     }
 
     fn draw_status(&self, frame: &mut Frame, area: Rect) {
-        let (text, style) = if let Some(toast) = &self.toast {
+        let (icon, text, color) = if let Some(toast) = &self.toast {
             if toast.until > Instant::now() {
-                let color = match toast.level {
-                    ToastLevel::Info => Color::Cyan,
-                    ToastLevel::Ok => ACCENT,
-                    ToastLevel::Warn => FG_WARN,
-                    ToastLevel::Err => FG_ERR,
-                };
-                (
-                    toast.text.clone(),
-                    Style::default().fg(color).add_modifier(Modifier::BOLD),
-                )
+                match toast.level {
+                    ToastLevel::Info => ("ℹ ", toast.text.clone(), FG_CYAN),
+                    ToastLevel::Ok => ("✓ ", toast.text.clone(), ACCENT_BRIGHT),
+                    ToastLevel::Warn => ("! ", toast.text.clone(), FG_WARN),
+                    ToastLevel::Err => ("✗ ", toast.text.clone(), FG_ERR),
+                }
             } else {
-                (self.last_hint.clone(), Style::default().fg(FG_DIM))
+                ("· ", self.last_hint.clone(), FG_DIM)
             }
         } else {
-            (self.last_hint.clone(), Style::default().fg(FG_DIM))
+            ("· ", self.last_hint.clone(), FG_DIM)
         };
-        let text = shorten_right(&text, area.width as usize);
-        frame.render_widget(Paragraph::new(Span::styled(text, style)), area);
+        let full = format!(" {icon}{text}");
+        let trimmed = shorten_right(&full, area.width as usize);
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                trimmed,
+                Style::default()
+                    .fg(color)
+                    .add_modifier(if color == FG_DIM {
+                        Modifier::empty()
+                    } else {
+                        Modifier::BOLD
+                    }),
+            )),
+            area,
+        );
     }
 
     fn draw_footer(&self, frame: &mut Frame, area: Rect) {
-        let focus = match self.focus {
-            Focus::Search => "搜索",
-            Focus::Results => "结果",
-            Focus::Jobs => "队列",
+        fill_bg(frame, area, BG_HEADER);
+        let hints: &[(&str, &str)] = match self.focus {
+            Focus::Search => &[
+                ("Enter", "搜索/直链入队"),
+                ("↑↓", "历史"),
+                ("Ctrl+U", "清空"),
+                ("Tab", "结果"),
+                ("Esc", "离开"),
+                ("?", "帮助"),
+            ],
+            Focus::Results => &[
+                ("Space", "勾选"),
+                ("a", "全选"),
+                ("d/Enter", "下载"),
+                ("[ ]", "翻页"),
+                ("t", "音质"),
+                ("m", "镜像"),
+                ("L", "登录"),
+                ("o", "目录"),
+                ("?", "帮助"),
+                ("q", "退出"),
+            ],
+            Focus::Jobs => &[
+                ("Enter", "详情"),
+                ("p", "播放"),
+                ("x", "取消"),
+                ("R", "重试"),
+                ("c", "清理"),
+                ("t", "音质"),
+                ("L", "登录"),
+                ("?", "帮助"),
+                ("q", "退出"),
+            ],
         };
-        let line1 = Line::from(vec![
-            Span::styled("Tab", Style::default().fg(ACCENT)),
-            Span::styled(" 切换 · ", Style::default().fg(FG_DIM)),
-            Span::styled("Space", Style::default().fg(ACCENT)),
-            Span::styled(" 选择 · ", Style::default().fg(FG_DIM)),
-            Span::styled("d/Enter", Style::default().fg(ACCENT)),
-            Span::styled(" 下载 · ", Style::default().fg(FG_DIM)),
-            Span::styled("t", Style::default().fg(ACCENT)),
-            Span::styled(" 音质 · ", Style::default().fg(FG_DIM)),
-            Span::styled("m", Style::default().fg(ACCENT)),
-            Span::styled(" 镜像 · ", Style::default().fg(FG_DIM)),
-            Span::styled("v", Style::default().fg(ACCENT)),
-            Span::styled(" 试听 · ", Style::default().fg(FG_DIM)),
-            Span::styled("L", Style::default().fg(ACCENT)),
-            Span::styled(" 登录 · ", Style::default().fg(FG_DIM)),
-            Span::styled("o", Style::default().fg(ACCENT)),
-            Span::styled(" 目录 · ", Style::default().fg(FG_DIM)),
-            Span::styled("?", Style::default().fg(ACCENT)),
-            Span::styled(" 帮助 · ", Style::default().fg(FG_DIM)),
-            Span::styled("q", Style::default().fg(ACCENT)),
-            Span::styled(" 退出", Style::default().fg(FG_DIM)),
-        ]);
-        let active = self.jobs.iter().filter(|j| j.status.is_active()).count();
-        let line2 = Line::from(vec![
-            Span::styled(format!("焦点: {focus}"), Style::default().fg(FG_DIM)),
-            Span::styled(
-                format!(
-                    " · 已选 {} 首 · 队列 {} 个（{} 进行中）",
-                    self.selected.len(),
-                    self.jobs.len(),
-                    active
-                ),
-                Style::default().fg(FG_DIM),
-            ),
-        ]);
-        frame.render_widget(Paragraph::new(vec![line1, line2]), area);
+        let mut spans = vec![Span::raw(" ")];
+        for (i, (k, desc)) in hints.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::raw(" "));
+            }
+            spans.push(Span::styled(
+                format!(" {k} "),
+                Style::default()
+                    .fg(ACCENT_BRIGHT)
+                    .bg(BG_KEYCAP)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(format!(" {desc}"), Style::default().fg(FG_DIM)));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
     // ==================== 弹窗 ====================
 
     fn draw_help(&self, frame: &mut Frame, area: Rect) {
-        let popup = centered_rect(area, 80, 94);
+        let popup = centered_rect(area, 82, 92);
         frame.render_widget(Clear, popup);
-        fill_bg(frame, popup);
+        fill_bg(frame, popup, BG_SURFACE);
         let block = Block::default()
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .padding(Padding::horizontal(1))
             .border_style(Style::default().fg(ACCENT))
             .title(Span::styled(
-                " 帮助 · 快捷键 ",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                " 帮助 · 快捷键与交互 ",
+                Style::default()
+                    .fg(ACCENT_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
             ));
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
@@ -1965,40 +2531,39 @@ impl App {
         let lines = vec![
             Line::from(Span::styled(
                 "搜索与结果",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(ACCENT_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
             )),
-            Line::from("  /            聚焦搜索框"),
-            Line::from("  Enter        搜索（输入框）/ 下载光标歌曲（结果表）"),
-            Line::from("  Space        选择 / 取消选择；a 全选或取消全选"),
-            Line::from("  d            下载选中歌曲（没有选中则下载光标行）"),
-            Line::from("  ↑ ↓ j k      移动；g / G 跳到顶部 / 底部"),
+            help_row("/", "聚焦搜索框（支持粘贴 QQ音乐链接直接入队）"),
+            help_row("↑ / ↓", "搜索框内切换历史记录；列表内上下移动"),
+            help_row("[ / ]", "搜索结果上一页 / 下一页"),
+            help_row("Space / a", "勾选当前歌曲 / 全选或取消全选"),
+            help_row("d / Enter", "下载选中歌曲（未勾选时下载光标行）"),
+            help_row("鼠标", "单击聚焦/选择，再次单击或右键勾选，滚轮翻阅"),
             Line::from(""),
             Line::from(Span::styled(
                 "下载队列",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(ACCENT_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
             )),
-            Line::from("  Tab          搜索 → 结果 → 队列 → 搜索"),
-            Line::from("  Enter        查看任务详情（详情里 p 播放、o 打开目录）"),
-            Line::from("  x            取消选中任务（保留 .part，可续传）"),
-            Line::from("  p            播放已完成文件（ffplay / mpv）"),
-            Line::from("  c            清空已完成 / 失败 / 取消的任务"),
+            help_row("Tab / 1 2 3", "在搜索、结果、队列之间快速切换（h/l 左右切）"),
+            help_row("Enter", "查看任务详情（详情里 p 播放、o 打开目录、R 重试）"),
+            help_row("x / R", "取消进行中的任务（保留 .part）/ 重试失败任务"),
+            help_row("p / c", "播放已完成文件（ffplay/mpv）/ 清理已结束任务"),
             Line::from(""),
             Line::from(Span::styled(
-                "全局",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                "全局设置",
+                Style::default()
+                    .fg(ACCENT_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
             )),
-            Line::from("  t            音质 128 → 320 → FLAC"),
-            Line::from("  m            匿名镜像 auto / migu / kuwo / netease / off"),
-            Line::from("  v            仅下载官方 60 秒试听"),
-            Line::from("  L            扫码登录（QQ音乐 App / 微信 / QQ）"),
-            Line::from("  r            刷新本地 Cookie 登录态"),
-            Line::from("  o            设置下载目录"),
-            Line::from("  q            退出；Ctrl+C 立即退出"),
+            help_row("t / m", "切换音质（128→320→FLAC）/ 匿名镜像源"),
+            help_row("v / f / V", "仅试听 60s / 禁止回落试听 / 开关时长校验"),
+            help_row("L / r / o", "扫码登录 / 刷新本地 Cookie / 修改下载目录"),
+            help_row("q / Ctrl+C", "退出（有任务进行中时会确认）/ 立即退出"),
             Line::from(""),
-            Line::from(Span::styled(
-                "提示: 搜索框聚焦时可打印字符优先输入；先按 Tab 离开搜索框再使用全局键。",
-                Style::default().fg(FG_DIM),
-            )),
             Line::from(Span::styled(
                 "Esc / Enter / q 关闭帮助",
                 Style::default().fg(FG_DIM),
@@ -2006,22 +2571,26 @@ impl App {
         ];
         frame.render_widget(
             Paragraph::new(lines)
-                .style(Style::default().fg(Color::Gray))
+                .style(Style::default().fg(FG_SOFT))
                 .wrap(Wrap { trim: false }),
             inner,
         );
     }
 
     fn draw_login(&self, frame: &mut Frame, area: Rect, index: usize) {
-        let popup = centered_rect(area, 58, 42);
+        let popup = centered_rect(area, 60, 44);
         frame.render_widget(Clear, popup);
-        fill_bg(frame, popup);
+        fill_bg(frame, popup, BG_SURFACE);
         let block = Block::default()
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .padding(Padding::horizontal(1))
             .border_style(Style::default().fg(ACCENT))
             .title(Span::styled(
                 " 扫码登录 ",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(ACCENT_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
             ));
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
@@ -2040,13 +2609,15 @@ impl App {
             let selected = i == index;
             lines.push(Line::from(vec![
                 Span::styled(
-                    if selected { "› " } else { "  " },
-                    Style::default().fg(ACCENT),
+                    if selected { "▸ " } else { "  " },
+                    Style::default().fg(ACCENT_BRIGHT),
                 ),
                 Span::styled(
                     *name,
                     if selected {
-                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(ACCENT_BRIGHT)
+                            .add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(FG)
                     },
@@ -2063,15 +2634,19 @@ impl App {
     }
 
     fn draw_outdir(&self, frame: &mut Frame, area: Rect) {
-        let popup = centered_rect(area, 70, 34);
+        let popup = centered_rect(area, 70, 32);
         frame.render_widget(Clear, popup);
-        fill_bg(frame, popup);
+        fill_bg(frame, popup, BG_SURFACE);
         let block = Block::default()
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .padding(Padding::horizontal(1))
             .border_style(Style::default().fg(ACCENT))
             .title(Span::styled(
-                " 下载目录 ",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                " 设置下载目录 ",
+                Style::default()
+                    .fg(ACCENT_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
             ));
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
@@ -2110,25 +2685,29 @@ impl App {
         let Some(job) = self.current_job() else {
             return;
         };
-        let popup = centered_rect(area, 76, 80);
+        let popup = centered_rect(area, 78, 82);
         frame.render_widget(Clear, popup);
-        fill_bg(frame, popup);
+        fill_bg(frame, popup, BG_SURFACE);
         let block = Block::default()
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .padding(Padding::horizontal(1))
             .border_style(Style::default().fg(ACCENT))
             .title(Span::styled(
                 format!(" 任务 #{} · 详情 ", job.id),
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(ACCENT_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
             ));
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
 
         let (status_text, color) = match job.status {
             JobStatus::Queued => ("等待中", FG_DIM),
-            JobStatus::Resolving => ("解析地址中", Color::Cyan),
-            JobStatus::Downloading => ("下载中", ACCENT),
-            JobStatus::Verifying => ("校验中", Color::Cyan),
-            JobStatus::Done => ("完成", ACCENT),
+            JobStatus::Resolving => ("解析地址中", FG_CYAN),
+            JobStatus::Downloading => ("下载中", ACCENT_BRIGHT),
+            JobStatus::Verifying => ("校验中", FG_CYAN),
+            JobStatus::Done => ("完成", ACCENT_BRIGHT),
             JobStatus::Failed => ("失败", FG_ERR),
             JobStatus::Cancelled => ("已取消", FG_WARN),
         };
@@ -2142,23 +2721,23 @@ impl App {
                 Span::styled(status_text, Style::default().fg(color)),
                 Span::styled(
                     format!("  ·  {}", job.quality.label()),
-                    Style::default().fg(FG_DIM),
+                    Style::default().fg(FG_SOFT),
                 ),
                 if job.preview {
                     Span::styled("  ·  官方试听", Style::default().fg(FG_WARN))
                 } else {
-                    Span::styled("", Style::default())
+                    Span::raw("")
                 },
             ]),
             Line::from(vec![
                 Span::styled("歌曲ID: ", Style::default().fg(FG_DIM)),
-                Span::styled(job.mid.clone(), Style::default().fg(Color::Cyan)),
+                Span::styled(job.mid.clone(), Style::default().fg(FG_CYAN)),
             ]),
         ];
         if !job.source.is_empty() {
             lines.push(Line::from(vec![
                 Span::styled("来源: ", Style::default().fg(FG_DIM)),
-                Span::styled(job.source.clone(), Style::default().fg(Color::Gray)),
+                Span::styled(job.source.clone(), Style::default().fg(FG_SOFT)),
             ]));
         }
         if job.total > 0 {
@@ -2173,7 +2752,7 @@ impl App {
         if let Some(path) = &job.path {
             lines.push(Line::from(vec![
                 Span::styled("文件: ", Style::default().fg(FG_DIM)),
-                Span::styled(path.display().to_string(), Style::default().fg(Color::Gray)),
+                Span::styled(path.display().to_string(), Style::default().fg(FG_SOFT)),
             ]));
         }
         if let Some(url) = &job.url {
@@ -2189,7 +2768,7 @@ impl App {
         if let Some(v) = job.verified {
             lines.push(Line::from(vec![
                 Span::styled("时长校验: ", Style::default().fg(FG_DIM)),
-                Span::styled(format!("{v:.1}s ✓"), Style::default().fg(ACCENT)),
+                Span::styled(format!("{v:.1}s ✓"), Style::default().fg(ACCENT_BRIGHT)),
             ]));
         }
         if let Some(err) = &job.error {
@@ -2203,7 +2782,7 @@ impl App {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 "过程日志",
-                Style::default().fg(FG_DIM).add_modifier(Modifier::BOLD),
+                Style::default().fg(FG_SOFT).add_modifier(Modifier::BOLD),
             )));
             for message in job.messages.iter().rev().take(12).rev() {
                 lines.push(Line::from(Span::styled(
@@ -2214,12 +2793,12 @@ impl App {
         }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "p 播放 · o 打开目录 · Esc 关闭",
+            "p 播放 · o 打开目录 · R 重试 · Esc 关闭",
             Style::default().fg(FG_DIM),
         )));
         frame.render_widget(
             Paragraph::new(lines)
-                .style(Style::default().fg(Color::Gray))
+                .style(Style::default().fg(FG_SOFT))
                 .wrap(Wrap { trim: false }),
             inner,
         );
@@ -2229,9 +2808,10 @@ impl App {
         let active = self.jobs.iter().filter(|j| j.status.is_active()).count();
         let popup = centered_rect(area, 56, 30);
         frame.render_widget(Clear, popup);
-        fill_bg(frame, popup);
+        fill_bg(frame, popup, BG_SURFACE);
         let block = Block::default()
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(FG_WARN))
             .title(Span::styled(
                 " 确认退出 ",
@@ -2241,6 +2821,7 @@ impl App {
         frame.render_widget(block, popup);
         frame.render_widget(
             Paragraph::new(vec![
+                Line::from(""),
                 Line::from(format!("还有 {active} 个任务未完成。")),
                 Line::from(Span::styled(
                     "退出会中断下载；.part 文件会保留，下次可续传。",
@@ -2249,7 +2830,7 @@ impl App {
                 Line::from(""),
                 Line::from(Span::styled(
                     "y / Enter 退出 · n / Esc 返回",
-                    Style::default().fg(FG_WARN),
+                    Style::default().fg(FG_WARN).add_modifier(Modifier::BOLD),
                 )),
             ])
             .style(Style::default().fg(FG))
@@ -2268,18 +2849,48 @@ enum Action {
 
 // ==================== 小工具 ====================
 
+fn pill(text: &str, fg: Color, bg: Color) -> Span<'static> {
+    Span::styled(format!(" {text} "), Style::default().fg(fg).bg(bg))
+}
+
+fn help_row(key: &'static str, desc: &'static str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            format!("  {key:<12}"),
+            Style::default()
+                .fg(ACCENT_BRIGHT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(desc, Style::default().fg(FG_SOFT)),
+    ])
+}
+
+fn best_quality_badge(song: &Song) -> (&'static str, Style) {
+    if song.size_flac > 0 {
+        ("FLAC", Style::default().fg(FG_FLAC).add_modifier(Modifier::BOLD))
+    } else if song.size_320 > 0 {
+        ("320k", Style::default().fg(ACCENT_BRIGHT))
+    } else if song.size_128 > 0 {
+        ("128k", Style::default().fg(FG_CYAN))
+    } else {
+        ("-", Style::default().fg(FG_DIM))
+    }
+}
+
 fn panel_block(title: String, focused: bool) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .style(Style::default().bg(BG_SURFACE))
         .border_style(if focused {
             Style::default().fg(ACCENT)
         } else {
-            Style::default().fg(ACCENT_DIM)
+            Style::default().fg(BORDER_IDLE)
         })
         .title(Span::styled(
             title,
             Style::default()
-                .fg(if focused { ACCENT } else { FG_DIM })
+                .fg(if focused { ACCENT_BRIGHT } else { FG_SOFT })
                 .add_modifier(Modifier::BOLD),
         ))
 }
@@ -2292,7 +2903,6 @@ fn next_mirror(current: &str) -> String {
     crate::mirror::POLICIES[(i + 1) % crate::mirror::POLICIES.len()].to_string()
 }
 
-/// 登录流程固定写默认 Cookie 路径；`--cookie-file` 场景需要同步一份。
 fn write_cookie_file(path: &Path, cookie: &str) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
@@ -2317,51 +2927,49 @@ fn write_cookie_file(path: &Path, cookie: &str) -> std::io::Result<()> {
     result
 }
 
-/// 队列行只显示来源的第一段（QQ音乐 / 咪咕音乐 / 会员票据桥…），
-/// 完整来源留在任务详情里，避免把进度数字挤出面板。
 fn short_source(source: &str) -> &str {
     source.split(" · ").next().unwrap_or(source)
 }
 
-fn job_detail_line(job: &TuiJob) -> Line<'static> {
+fn job_detail_line(job: &TuiJob, bar_width: usize) -> Line<'static> {
     let dim = Style::default().fg(FG_DIM);
     match job.status {
-        JobStatus::Queued => Line::from(Span::styled("     等待中…", dim)),
+        JobStatus::Queued => Line::from(Span::styled("     等待调度…", dim)),
         JobStatus::Resolving => Line::from(Span::styled(
             format!(
-                "     解析地址{}",
-                if job.source.is_empty() { "" } else { "…" }
+                "     解析音源{}",
+                if job.source.is_empty() { "…" } else { "" }
             ),
-            Style::default().fg(Color::Cyan),
+            Style::default().fg(FG_CYAN),
         )),
         JobStatus::Downloading => {
             let ratio = job.ratio().unwrap_or(0.0);
-            let filled = (ratio * 10.0).round() as usize;
-            let bar = format!(
-                "[{}{}]",
-                "█".repeat(filled.min(10)),
-                "░".repeat(10 - filled.min(10))
-            );
+            let filled = (ratio * bar_width as f64).round() as usize;
+            let filled = filled.min(bar_width);
+            let done_bar = "━".repeat(filled);
+            let rem_bar = "─".repeat(bar_width - filled);
             let pct = format!("{:>3.0}%", ratio * 100.0);
             let speed = util::human_speed(job.speed);
             let mut spans = vec![
-                Span::styled(format!("     {bar} "), Style::default().fg(ACCENT)),
-                Span::styled(pct, dim),
+                Span::raw("     "),
+                Span::styled(done_bar, Style::default().fg(ACCENT_BRIGHT)),
+                Span::styled(rem_bar, Style::default().fg(BORDER_IDLE)),
+                Span::styled(format!(" {pct}"), Style::default().fg(FG_SOFT)),
                 Span::styled(format!("  {}", util::human_bytes(job.downloaded)), dim),
-                Span::styled(format!("  {speed}"), Style::default().fg(Color::Cyan)),
+                Span::styled(format!("  {speed}"), Style::default().fg(FG_CYAN)),
             ];
+            if let Some(eta) = job.eta_text() {
+                spans.push(Span::styled(format!("  ETA {eta}"), dim));
+            }
             let source = short_source(&job.source);
             if !source.is_empty() {
-                spans.push(Span::styled(
-                    format!("  ·  {source}"),
-                    Style::default().fg(FG_DIM),
-                ));
+                spans.push(Span::styled(format!("  · {source}"), dim));
             }
             Line::from(spans)
         }
         JobStatus::Verifying => Line::from(Span::styled(
-            "     下载完成，校验时长…",
-            Style::default().fg(Color::Cyan),
+            "     下载完成，正在核对音频时长…",
+            Style::default().fg(FG_CYAN),
         )),
         JobStatus::Done => {
             let path = job
@@ -2374,9 +2982,9 @@ fn job_detail_line(job: &TuiJob) -> Line<'static> {
                 })
                 .unwrap_or_default();
             Line::from(vec![
-                Span::styled("     ✓ 完成", Style::default().fg(ACCENT)),
+                Span::styled("     ✓ 完成", Style::default().fg(ACCENT_BRIGHT)),
                 Span::styled(
-                    format!("  {}  {}", util::human_bytes(job.downloaded), path),
+                    format!("  {}  {path}", util::human_bytes(job.downloaded)),
                     dim,
                 ),
             ])
@@ -2394,14 +3002,14 @@ fn job_detail_line(job: &TuiJob) -> Line<'static> {
             Style::default().fg(FG_ERR),
         )),
         JobStatus::Cancelled => Line::from(Span::styled(
-            "     ⊘ 已取消（.part 保留，可续传）",
+            "     ⊘ 已取消（.part 保留，按 R 重试续传）",
             Style::default().fg(FG_WARN),
         )),
     }
 }
 
-fn fill_bg(frame: &mut Frame, area: Rect) {
-    frame.render_widget(Block::default().style(Style::default().bg(BG)), area);
+fn fill_bg(frame: &mut Frame, area: Rect, color: Color) {
+    frame.render_widget(Block::default().style(Style::default().bg(color)), area);
 }
 
 fn centered_rect(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
@@ -2420,7 +3028,6 @@ fn centered_rect(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
     mid_h
 }
 
-/// 从左边裁掉 `scroll` 个显示列，再截到 `width` 列。
 fn display_slice_scrolled(s: &str, scroll: usize, width: usize) -> String {
     let mut out = String::new();
     let mut skipped = 0usize;
@@ -2503,6 +3110,25 @@ mod tests {
         let mut app = test_app();
         app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(app.focus, Focus::Results);
+        app.on_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Jobs);
+        app.on_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Search);
+    }
+
+    #[test]
+    fn search_history_navigation_works() {
+        let mut app = test_app();
+        app.push_history("晴天");
+        app.push_history("稻香");
+        app.history_prev();
+        assert_eq!(app.input.text, "稻香");
+        app.history_prev();
+        assert_eq!(app.input.text, "晴天");
+        app.history_next();
+        assert_eq!(app.input.text, "稻香");
+        app.history_next();
+        assert_eq!(app.input.text, "");
     }
 
     #[test]

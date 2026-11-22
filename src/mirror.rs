@@ -623,6 +623,7 @@ mod tests {
             name: name.into(),
             artists: vec![artist.into()],
             album: String::new(),
+            album_mid: String::new(),
             duration,
             size_128: 0,
             size_320: 0,

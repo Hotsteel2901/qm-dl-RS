@@ -97,6 +97,7 @@ pub struct Song {
     pub name: String,
     pub artists: Vec<String>,
     pub album: String,
+    pub album_mid: String,
     pub duration: u64,
     pub size_128: u64,
     pub size_320: u64,
@@ -107,6 +108,17 @@ pub struct Song {
 impl Song {
     pub fn artist_str(&self) -> String {
         self.artists.join("/")
+    }
+
+    pub fn cover_url(&self) -> Option<String> {
+        if self.album_mid.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "https://y.gtimg.cn/music/photo_new/T002R300x300M000{}.jpg",
+                self.album_mid
+            ))
+        }
     }
 
     pub fn size_for(&self, q: Quality) -> u64 {
@@ -205,11 +217,17 @@ impl QqClient {
 
     /// 搜索歌曲。该接口匿名可用。
     pub fn search(&self, keyword: &str, limit: usize) -> Result<Vec<Song>> {
+        self.search_page(keyword, limit, 1)
+    }
+
+    /// 分页搜索歌曲（page 从 1 开始）。
+    pub fn search_page(&self, keyword: &str, limit: usize, page: usize) -> Result<Vec<Song>> {
         let n = limit.clamp(1, 50).to_string();
+        let p = page.max(1).to_string();
         let mut errors = Vec::new();
         let mut saw_empty = false;
         for url in SEARCH_URLS {
-            match self.search_at(url, keyword, &n) {
+            match self.search_at(url, keyword, &n, &p) {
                 Ok(songs) if !songs.is_empty() => return Ok(songs),
                 Ok(_) => {
                     saw_empty = true;
@@ -225,12 +243,12 @@ impl QqClient {
         }
     }
 
-    fn search_at(&self, url: &str, keyword: &str, n: &str) -> Result<Vec<Song>> {
+    fn search_at(&self, url: &str, keyword: &str, n: &str, p: &str) -> Result<Vec<Song>> {
         let resp = self
             .http
             .get(url)
             .query(&[
-                ("p", "1"),
+                ("p", p),
                 ("n", n),
                 ("w", keyword),
                 ("format", "json"),
@@ -417,6 +435,13 @@ fn parse_song(v: &Value) -> Option<Song> {
                 .map(str::to_string)
         })
         .unwrap_or_default();
+    let album_mid = get_str(v, &["albummid", "album_mid", "albumMid"])
+        .or_else(|| {
+            v.pointer("/album/mid")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
     let artists = v
         .get("singer")
         .and_then(Value::as_array)
@@ -445,6 +470,7 @@ fn parse_song(v: &Value) -> Option<Song> {
         name,
         artists,
         album,
+        album_mid,
         duration,
         size_128,
         size_320,

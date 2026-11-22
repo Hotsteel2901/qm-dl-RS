@@ -56,8 +56,18 @@ pub struct Options {
 
 // ==================== 任务模型 ====================
 
+#[derive(Clone)]
+struct RuntimeConfig {
+    out: PathBuf,
+    quality: Quality,
+    mirror: String,
+    verify: bool,
+    bridge: Option<String>,
+}
+
 struct JobSpec {
     mid: String,
+    album_mid: String,
     quality: Quality,
     preview: bool,
     no_preview: bool,
@@ -70,6 +80,7 @@ struct JobSpec {
 struct JobState {
     name: String,
     artist: String,
+    album_mid: String,
     status: &'static str,
     stage: String,
     quality: Quality,
@@ -96,10 +107,12 @@ struct Job {
 
 struct State {
     options: Arc<Options>,
+    config: Mutex<RuntimeConfig>,
     jobs: Mutex<HashMap<u64, Arc<Job>>>,
     next_id: AtomicU64,
     queue: Mutex<Sender<u64>>,
     login: Arc<Mutex<LoginState>>,
+    cover_cache: Mutex<HashMap<String, (Vec<u8>, &'static str)>>,
 }
 
 #[derive(Default)]
@@ -124,12 +137,21 @@ pub fn serve(options: Options) -> Result<()> {
     let server = Server::http(&addr).map_err(|e| anyhow::anyhow!("监听 {addr} 失败: {e}"))?;
 
     let (tx, rx) = mpsc::channel::<u64>();
+    let runtime = RuntimeConfig {
+        out: options.out.clone(),
+        quality: options.quality,
+        mirror: options.mirror.clone(),
+        verify: options.verify,
+        bridge: options.bridge.clone(),
+    };
     let state = Arc::new(State {
         options: Arc::new(options),
+        config: Mutex::new(runtime),
         jobs: Mutex::new(HashMap::new()),
         next_id: AtomicU64::new(1),
         queue: Mutex::new(tx),
         login: Arc::new(Mutex::new(LoginState::default())),
+        cover_cache: Mutex::new(HashMap::new()),
     });
     spawn_worker(state.clone(), rx);
 
@@ -274,6 +296,9 @@ fn run_job(state: &State, job: &Arc<Job>) {
             let mut st = job.state.lock().unwrap_or_else(|e| e.into_inner());
             st.name = song.name.clone();
             st.artist = song.artist_str();
+            if !song.album_mid.is_empty() {
+                st.album_mid = song.album_mid.clone();
+            }
             st.stage = "解析下载地址…".to_string();
         }
 
@@ -455,7 +480,7 @@ fn handle(state: Arc<State>, mut request: Request) {
                     header("Referrer-Policy", "no-referrer"),
                     header(
                         "Content-Security-Policy",
-                        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+                        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; media-src 'self' http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
                     ),
                 ],
             );
@@ -473,6 +498,22 @@ fn handle(state: Arc<State>, mut request: Request) {
             let value = health_json(&state);
             respond_json(request, 200, value);
         }
+        (Method::Get, "/api/config") => {
+            respond_json(request, 200, config_json(&state));
+        }
+        (Method::Post, "/api/config") => {
+            let body = match read_json(&mut request) {
+                Ok(body) => body,
+                Err(e) => {
+                    respond_error(request, 400, format!("{e:#}"));
+                    return;
+                }
+            };
+            match update_config(&state, &body) {
+                Ok(value) => respond_json(request, 200, value),
+                Err(e) => respond_error(request, 400, format!("{e:#}")),
+            }
+        }
         (Method::Get, "/api/search") => {
             let value = search_json(&state, &query);
             let status = if value.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -481,6 +522,89 @@ fn handle(state: Arc<State>, mut request: Request) {
                 400
             };
             respond_json(request, status, value);
+        }
+        (Method::Get, path) if path.starts_with("/api/song/") => {
+            let mid = &path["/api/song/".len()..];
+            let value = song_detail_json(&state, mid);
+            let status = if value.get("ok").and_then(Value::as_bool) == Some(true) {
+                200
+            } else {
+                400
+            };
+            respond_json(request, status, value);
+        }
+        (Method::Get | Method::Head, path) if path.starts_with("/api/cover/") => {
+            let album_mid = &path["/api/cover/".len()..];
+            serve_cover(request, &state, album_mid);
+        }
+        (Method::Post, "/api/resolve") => {
+            let body = match read_json(&mut request) {
+                Ok(body) => body,
+                Err(e) => {
+                    respond_error(request, 400, format!("{e:#}"));
+                    return;
+                }
+            };
+            match resolve_stream_json(&state, &body) {
+                Ok(value) => respond_json(request, 200, value),
+                Err(e) => respond_error(request, 400, format!("{e:#}")),
+            }
+        }
+        (Method::Get, "/api/library") => {
+            let value = library_json(&state);
+            respond_json(request, 200, value);
+        }
+        (Method::Get | Method::Head, "/api/library/file") => {
+            let name = query.get("name").map(String::as_str).unwrap_or("");
+            serve_library_file(request, &state, name, query.contains_key("download"));
+        }
+        (Method::Delete, "/api/library/file") => {
+            if let Err(e) = check_same_origin(&request) {
+                respond_error(request, 403, format!("{e:#}"));
+                return;
+            }
+            let name = query.get("name").map(String::as_str).unwrap_or("");
+            match delete_library_file(&state, name) {
+                Ok(()) => respond_json(request, 200, json!({"ok": true})),
+                Err(e) => respond_error(request, 400, format!("{e:#}")),
+            }
+        }
+        (Method::Post, "/api/library/delete") => {
+            let body = match read_json(&mut request) {
+                Ok(body) => body,
+                Err(e) => {
+                    respond_error(request, 400, format!("{e:#}"));
+                    return;
+                }
+            };
+            let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+            match delete_library_file(&state, name) {
+                Ok(()) => respond_json(request, 200, json!({"ok": true})),
+                Err(e) => respond_error(request, 400, format!("{e:#}")),
+            }
+        }
+        (Method::Post, "/api/auth/cookie") => {
+            let body = match read_json(&mut request) {
+                Ok(body) => body,
+                Err(e) => {
+                    respond_error(request, 400, format!("{e:#}"));
+                    return;
+                }
+            };
+            match save_auth_cookie(&state, &body) {
+                Ok(value) => respond_json(request, 200, value),
+                Err(e) => respond_error(request, 400, format!("{e:#}")),
+            }
+        }
+        (Method::Post, "/api/auth/logout") => {
+            if let Err(e) = read_json(&mut request) {
+                respond_error(request, 400, format!("{e:#}"));
+                return;
+            }
+            match logout_auth(&state) {
+                Ok(value) => respond_json(request, 200, value),
+                Err(e) => respond_error(request, 400, format!("{e:#}")),
+            }
         }
         (Method::Get, "/api/jobs") => {
             let value = jobs_json(&state);
@@ -542,6 +666,20 @@ fn handle(state: Arc<State>, mut request: Request) {
             cancel_login(&state);
             respond_json(request, 200, json!({"ok": true}));
         }
+        (Method::Delete, path) if path.starts_with("/api/jobs/") => {
+            if let Err(e) = check_same_origin(&request) {
+                respond_error(request, 403, format!("{e:#}"));
+                return;
+            }
+            match parse_job_id(path, "") {
+                Some(id) => match remove_job(&state, id) {
+                    Ok(true) => respond_json(request, 200, json!({"ok": true, "removed": true})),
+                    Ok(false) => respond_error(request, 404, "任务不存在"),
+                    Err(e) => respond_error(request, 409, format!("{e:#}")),
+                },
+                None => respond_error(request, 404, "任务不存在"),
+            }
+        }
         (method, path) if method == Method::Post && path.starts_with("/api/jobs/") => {
             if path.ends_with("/cancel") {
                 if let Err(e) = read_json(&mut request) {
@@ -554,6 +692,31 @@ fn handle(state: Arc<State>, mut request: Request) {
                             respond_json(request, 200, json!({"ok": true, "cancelled": cancelled}))
                         }
                         None => respond_error(request, 404, "任务不存在"),
+                    },
+                    None => respond_error(request, 404, "任务不存在"),
+                }
+            } else if path.ends_with("/retry") {
+                if let Err(e) = read_json(&mut request) {
+                    respond_error(request, 400, format!("{e:#}"));
+                    return;
+                }
+                match parse_job_id(path, "/retry") {
+                    Some(id) => match retry_job(&state, id) {
+                        Ok(new_id) => respond_json(request, 200, json!({"ok": true, "id": new_id})),
+                        Err(e) => respond_error(request, 400, format!("{e:#}")),
+                    },
+                    None => respond_error(request, 404, "任务不存在"),
+                }
+            } else if path.ends_with("/delete") {
+                if let Err(e) = read_json(&mut request) {
+                    respond_error(request, 400, format!("{e:#}"));
+                    return;
+                }
+                match parse_job_id(path, "/delete") {
+                    Some(id) => match remove_job(&state, id) {
+                        Ok(true) => respond_json(request, 200, json!({"ok": true, "removed": true})),
+                        Ok(false) => respond_error(request, 404, "任务不存在"),
+                        Err(e) => respond_error(request, 409, format!("{e:#}")),
                     },
                     None => respond_error(request, 404, "任务不存在"),
                 }
@@ -636,46 +799,146 @@ fn parse_job_id(path: &str, suffix: &str) -> Option<u64> {
 
 // ==================== API 实现 ====================
 
-fn health_json(state: &State) -> Value {
-    let o = &state.options;
-    let auth = load_auth(o);
-    let (logged_in, uin, source, auth_error) = match auth {
-        Ok(auth) => (
-            auth.logged_in,
-            if auth.logged_in {
-                util::mask(&auth.uin)
-            } else {
-                String::new()
-            },
-            auth.source,
-            Value::Null,
-        ),
-        Err(e) => (
-            false,
-            String::new(),
-            "读取 Cookie 失败".to_string(),
-            json!(format!("{e:#}")),
-        ),
-    };
-    let login_block = login_block_reason(o);
+fn current_config(state: &State) -> RuntimeConfig {
+    state
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn auth_status_json(options: &Options) -> Value {
+    match load_auth(options) {
+        Ok(auth) => json!({
+            "logged_in": auth.logged_in,
+            "uin": if auth.logged_in { util::mask(&auth.uin) } else { String::new() },
+            "source": auth.source,
+            "error": Value::Null,
+        }),
+        Err(e) => json!({
+            "logged_in": false,
+            "uin": "",
+            "source": "读取 Cookie 失败",
+            "error": format!("{e:#}"),
+        }),
+    }
+}
+
+fn config_json(state: &State) -> Value {
+    let cfg = current_config(state);
     json!({
         "ok": true,
+        "out_dir": cfg.out.display().to_string(),
+        "default_quality": cfg.quality.slug(),
+        "default_quality_label": cfg.quality.label(),
+        "mirror": cfg.mirror,
+        "verify": cfg.verify,
+        "bridge": cfg.bridge,
+    })
+}
+
+fn update_config(state: &State, body: &Value) -> Result<Value> {
+    let mut cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(out) = body.get("out_dir").and_then(Value::as_str) {
+        let trimmed = out.trim();
+        if trimmed.is_empty() {
+            bail!("下载目录不能为空");
+        }
+        let path = util::expand_tilde(trimmed);
+        if path.exists() && !path.is_dir() {
+            bail!("目标路径不是目录: {}", path.display());
+        }
+        std::fs::create_dir_all(&path)
+            .with_context(|| format!("创建下载目录失败: {}", path.display()))?;
+        cfg.out = path;
+    }
+    if let Some(q) = body
+        .get("default_quality")
+        .or_else(|| body.get("quality"))
+        .and_then(Value::as_str)
+    {
+        cfg.quality = Quality::from_str_loose(q).context("quality 必须是 128 / 320 / flac")?;
+    }
+    if let Some(m) = body.get("mirror").and_then(Value::as_str) {
+        if !crate::mirror::POLICIES.contains(&m) {
+            bail!("mirror 必须是 auto / migu / kuwo / netease / off");
+        }
+        cfg.mirror = m.to_string();
+    }
+    if let Some(v) = body.get("verify").and_then(Value::as_bool) {
+        cfg.verify = v;
+    }
+    if let Some(bridge_val) = body.get("bridge") {
+        match bridge_val {
+            Value::Null => cfg.bridge = None,
+            Value::String(s) => {
+                let s = s.trim();
+                if s.is_empty() {
+                    cfg.bridge = None;
+                } else if s.starts_with("http://") || s.starts_with("https://") {
+                    cfg.bridge = Some(s.to_string());
+                } else {
+                    bail!("票据桥地址必须以 http:// 或 https:// 开头");
+                }
+            }
+            _ => bail!("bridge 必须是字符串或 null"),
+        }
+    }
+    let snapshot = cfg.clone();
+    drop(cfg);
+    Ok(json!({
+        "ok": true,
+        "out_dir": snapshot.out.display().to_string(),
+        "default_quality": snapshot.quality.slug(),
+        "default_quality_label": snapshot.quality.label(),
+        "mirror": snapshot.mirror,
+        "verify": snapshot.verify,
+        "bridge": snapshot.bridge,
+    }))
+}
+
+fn health_json(state: &State) -> Value {
+    let o = &state.options;
+    let cfg = current_config(state);
+    let login_block = login_block_reason(o);
+    let (total_jobs, active_jobs, done_jobs, failed_jobs) = {
+        let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = 0usize;
+        let mut done = 0usize;
+        let mut failed = 0usize;
+        for job in jobs.values() {
+            let st = job.state.lock().unwrap_or_else(|e| e.into_inner());
+            match st.status {
+                "queued" | "resolving" | "downloading" | "verifying" => active += 1,
+                "done" => done += 1,
+                "failed" => failed += 1,
+                _ => {}
+            }
+        }
+        (jobs.len(), active, done, failed)
+    };
+    let library_count = scan_library_files(&cfg.out).len();
+    json!({
+        "ok": true,
+        "api_version": 2,
         "version": env!("CARGO_PKG_VERSION"),
         "anon": o.anon,
         "login_available": login_block.is_none(),
         "login_blocked_reason": login_block,
-        "auth": {
-            "logged_in": logged_in,
-            "uin": uin,
-            "source": source,
-            "error": auth_error,
+        "auth": auth_status_json(o),
+        "out_dir": cfg.out.display().to_string(),
+        "bridge": cfg.bridge,
+        "default_quality": cfg.quality.slug(),
+        "default_quality_label": cfg.quality.label(),
+        "mirror": cfg.mirror,
+        "verify": cfg.verify,
+        "stats": {
+            "total": total_jobs,
+            "active": active_jobs,
+            "done": done_jobs,
+            "failed": failed_jobs,
+            "library": library_count,
         },
-        "out_dir": o.out.display().to_string(),
-        "bridge": o.bridge,
-        "default_quality": o.quality.slug(),
-        "default_quality_label": o.quality.label(),
-        "mirror": o.mirror,
-        "verify": o.verify,
     })
 }
 
@@ -692,21 +955,264 @@ fn search_json(state: &State, query: &HashMap<String, String>) -> Value {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(20)
         .clamp(1, 50);
+    let page = query
+        .get("page")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 20);
     let result = (|| -> Result<Vec<Song>> {
         let auth = load_auth(&state.options)?;
         let client = QqClient::new(auth, state.options.proxy.as_deref(), state.options.insecure)?;
-        client.search(&keyword, limit)
+        client.search_page(&keyword, limit, page)
     })();
     match result {
-        Ok(songs) => json!({
-            "ok": true,
-            "songs": songs.iter().map(song_json).collect::<Vec<_>>(),
-        }),
+        Ok(songs) => {
+            let has_more = songs.len() >= limit;
+            json!({
+                "ok": true,
+                "page": page,
+                "limit": limit,
+                "has_more": has_more,
+                "songs": songs.iter().map(song_json).collect::<Vec<_>>(),
+            })
+        }
         Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
     }
 }
 
+fn song_detail_json(state: &State, raw_mid: &str) -> Value {
+    let mid = util::parse_mid(raw_mid);
+    if !valid_mid(&mid) {
+        return json!({"ok": false, "error": format!("非法 songmid: {mid}")});
+    }
+    let result = (|| -> Result<Song> {
+        let auth = load_auth(&state.options)?;
+        let client = QqClient::new(auth, state.options.proxy.as_deref(), state.options.insecure)?;
+        client.detail(&mid)
+    })();
+    match result {
+        Ok(song) => json!({"ok": true, "song": song_json(&song)}),
+        Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
+    }
+}
+
+fn serve_cover(request: Request, state: &State, album_mid: &str) {
+    if !valid_mid(album_mid) {
+        respond_error(request, 400, "非法 album_mid");
+        return;
+    }
+    if let Some((bytes, mime)) = state
+        .cover_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(album_mid)
+        .cloned()
+    {
+        respond_bytes(
+            request,
+            200,
+            mime,
+            bytes,
+            vec![header("Cache-Control", "public, max-age=86400")],
+        );
+        return;
+    }
+    let url = format!("https://y.gtimg.cn/music/photo_new/T002R300x300M000{album_mid}.jpg");
+    let fetched = (|| -> Result<(Vec<u8>, &'static str)> {
+        let client = QqClient::new(
+            Auth::anonymous(),
+            state.options.proxy.as_deref(),
+            state.options.insecure,
+        )?;
+        let resp = client
+            .client()
+            .get(&url)
+            .header("Referer", "https://y.qq.com/")
+            .send()
+            .context("获取专辑封面失败")?;
+        if !resp.status().is_success() {
+            bail!("封面返回 HTTP {}", resp.status());
+        }
+        let bytes = resp.bytes().context("读取封面数据失败")?.to_vec();
+        let mime = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+            "image/png"
+        } else if bytes.starts_with(b"RIFF") {
+            "image/webp"
+        } else {
+            "image/jpeg"
+        };
+        Ok((bytes, mime))
+    })();
+    match fetched {
+        Ok((bytes, mime)) => {
+            {
+                let mut cache = state.cover_cache.lock().unwrap_or_else(|e| e.into_inner());
+                if cache.len() >= 128 {
+                    cache.clear();
+                }
+                cache.insert(album_mid.to_string(), (bytes.clone(), mime));
+            }
+            respond_bytes(
+                request,
+                200,
+                mime,
+                bytes,
+                vec![header("Cache-Control", "public, max-age=86400")],
+            );
+        }
+        Err(_) => respond_error(request, 404, "封面不可用"),
+    }
+}
+
+fn resolve_stream_json(state: &State, body: &Value) -> Result<Value> {
+    let raw_mid = body
+        .get("mid")
+        .or_else(|| body.get("songmid"))
+        .and_then(Value::as_str)
+        .context("缺少 mid")?;
+    let mid = util::parse_mid(raw_mid);
+    if !valid_mid(&mid) {
+        bail!("非法 songmid: {mid}");
+    }
+    let cfg = current_config(state);
+    let quality = match body.get("quality").and_then(Value::as_str) {
+        Some(q) => Quality::from_str_loose(q).context("quality 必须是 128 / 320 / flac")?,
+        None => cfg.quality,
+    };
+    let preview_only = body
+        .get("preview")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let no_preview = body
+        .get("no_preview")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mirror = body
+        .get("mirror")
+        .and_then(Value::as_str)
+        .unwrap_or(&cfg.mirror)
+        .to_string();
+    if !crate::mirror::POLICIES.contains(&mirror.as_str()) {
+        bail!("mirror 必须是 auto / migu / kuwo / netease / off");
+    }
+
+    let auth = load_auth(&state.options)?;
+    let client = QqClient::new(auth, state.options.proxy.as_deref(), state.options.insecure)?;
+    let song = client.detail(&mid)?;
+    let req = flow::Request {
+        quality,
+        out: cfg.out,
+        dry_run: true,
+        preview_only,
+        no_preview,
+        mirror,
+        bridge: cfg.bridge,
+        verify: false,
+        cancel: None,
+    };
+    let mut resolved_quality = quality;
+    let mut source = String::new();
+    let mut is_preview = preview_only;
+    let mut degraded = false;
+    let mut expected_size = 0u64;
+    let mut messages = Vec::new();
+    let outcome = flow::execute(&client, &song, &req, &mut |ev| match ev {
+        FlowEvent::Message { text, .. } => messages.push(text),
+        FlowEvent::Resolved {
+            quality,
+            source: s,
+            preview,
+            degraded: d,
+            expected_size: sz,
+        } => {
+            resolved_quality = quality;
+            source = s;
+            is_preview = preview;
+            degraded = d;
+            expected_size = sz;
+        }
+        _ => {}
+    })?;
+    let (url, file_name) = match outcome {
+        flow::Outcome::DryRun { path, url } => (
+            url,
+            path.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+        ),
+        flow::Outcome::Downloaded { path, .. } => (
+            String::new(),
+            path.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+        ),
+    };
+    Ok(json!({
+        "ok": true,
+        "song": song_json(&song),
+        "quality": resolved_quality.slug(),
+        "quality_label": resolved_quality.label(),
+        "source": source,
+        "preview": is_preview,
+        "degraded": degraded,
+        "expected_size": expected_size,
+        "url": url,
+        "file_name": file_name,
+        "messages": messages,
+    }))
+}
+
+fn save_auth_cookie(state: &State, body: &Value) -> Result<Value> {
+    if let Some(reason) = login_block_reason(&state.options) {
+        bail!("{reason}");
+    }
+    let cookie = body
+        .get("cookie")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("Cookie 不能为空")?;
+    let auth = Auth::from_cookie(cookie, "手动导入");
+    if !auth.logged_in {
+        bail!("Cookie 缺少有效字段（需要 qm_keyst / qqmusic_key 以及 uin / wxuin）");
+    }
+    let path = state
+        .options
+        .cookie_file
+        .clone()
+        .unwrap_or_else(crate::auth::default_cookie_path);
+    crate::auth::write_cookie_file(&path, &auth.cookie)?;
+    Ok(json!({
+        "ok": true,
+        "auth": auth_status_json(&state.options),
+    }))
+}
+
+fn logout_auth(state: &State) -> Result<Value> {
+    if let Some(reason) = login_block_reason(&state.options) {
+        bail!("{reason}");
+    }
+    let path = state
+        .options
+        .cookie_file
+        .clone()
+        .unwrap_or_else(crate::auth::default_cookie_path);
+    if path.exists() {
+        std::fs::remove_file(&path)
+            .with_context(|| format!("删除 Cookie 文件失败: {}", path.display()))?;
+    }
+    Ok(json!({
+        "ok": true,
+        "auth": auth_status_json(&state.options),
+    }))
+}
+
 fn song_json(song: &Song) -> Value {
+    let cover_url = if song.album_mid.is_empty() {
+        Value::Null
+    } else {
+        json!(format!("/api/cover/{}", song.album_mid))
+    };
     json!({
         "songmid": song.mid,
         "media_mid": song.media_mid,
@@ -714,6 +1220,9 @@ fn song_json(song: &Song) -> Value {
         "artists": song.artists,
         "artist": song.artist_str(),
         "album": song.album,
+        "album_mid": song.album_mid,
+        "cover_url": cover_url,
+        "remote_cover_url": song.cover_url(),
         "duration": song.duration,
         "duration_text": song.duration_str(),
         "size_128": song.size_128,
@@ -728,12 +1237,14 @@ struct PendingJob {
     mid: String,
     name: String,
     artist: String,
+    album_mid: String,
 }
 
 fn create_jobs(state: &State, body: &Value) -> Result<Vec<u64>> {
+    let cfg = current_config(state);
     let quality = match body.get("quality").and_then(Value::as_str) {
         Some(q) => Quality::from_str_loose(q).context("quality 必须是 128 / 320 / flac")?,
-        None => state.options.quality,
+        None => cfg.quality,
     };
     let preview = body
         .get("preview")
@@ -746,7 +1257,7 @@ fn create_jobs(state: &State, body: &Value) -> Result<Vec<u64>> {
     let mirror = body
         .get("mirror")
         .and_then(Value::as_str)
-        .unwrap_or(&state.options.mirror)
+        .unwrap_or(&cfg.mirror)
         .to_string();
     if !crate::mirror::POLICIES.contains(&mirror.as_str()) {
         bail!("mirror 必须是 auto / migu / kuwo / netease / off");
@@ -754,7 +1265,7 @@ fn create_jobs(state: &State, body: &Value) -> Result<Vec<u64>> {
     let verify = body
         .get("verify")
         .and_then(Value::as_bool)
-        .unwrap_or(state.options.verify);
+        .unwrap_or(cfg.verify);
 
     let songs = body
         .get("songs")
@@ -769,15 +1280,15 @@ fn create_jobs(state: &State, body: &Value) -> Result<Vec<u64>> {
 
     let mut pending = Vec::with_capacity(songs.len());
     for item in songs {
-        let (mid, name, artist) = match item {
-            Value::String(mid) => (mid.clone(), String::new(), String::new()),
+        let (mid, name, artist, album_mid) = match item {
+            Value::String(mid) => (util::parse_mid(mid), String::new(), String::new(), String::new()),
             Value::Object(obj) => {
-                let mid = obj
+                let raw_mid = obj
                     .get("mid")
                     .or_else(|| obj.get("songmid"))
                     .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                    .unwrap_or("");
+                let mid = util::parse_mid(raw_mid);
                 let name = obj
                     .get("name")
                     .and_then(Value::as_str)
@@ -796,75 +1307,148 @@ fn create_jobs(state: &State, body: &Value) -> Result<Vec<u64>> {
                         })
                     })
                     .unwrap_or_default();
-                (mid, name, artist)
+                let album_mid = obj
+                    .get("album_mid")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                (mid, name, artist, album_mid)
             }
             _ => bail!("songs 里的每一项必须是 songmid 字符串或对象"),
         };
         if !valid_mid(&mid) {
             bail!("非法 songmid: {mid}");
         }
-        pending.push(PendingJob { mid, name, artist });
+        pending.push(PendingJob {
+            mid,
+            name,
+            artist,
+            album_mid,
+        });
     }
 
     let mut ids = Vec::with_capacity(pending.len());
-    let queue = state.queue.lock().unwrap_or_else(|e| e.into_inner());
     for item in pending {
-        let id = state.next_id.fetch_add(1, Ordering::SeqCst);
-        let name = if item.name.is_empty() {
-            item.mid.clone()
-        } else {
-            item.name.clone()
-        };
-        let job = Arc::new(Job {
-            id,
-            spec: JobSpec {
+        let id = enqueue_job_spec(
+            state,
+            JobSpec {
                 mid: item.mid,
+                album_mid: item.album_mid.clone(),
                 quality,
                 preview,
                 no_preview,
                 mirror: mirror.clone(),
                 verify,
-                bridge: state.options.bridge.clone(),
-                out: state.options.out.clone(),
+                bridge: cfg.bridge.clone(),
+                out: cfg.out.clone(),
             },
-            state: Mutex::new(JobState {
-                name,
-                artist: item.artist,
-                status: "queued",
-                stage: "等待中…".to_string(),
-                quality,
-                preview,
-                source: String::new(),
-                path: None,
-                url: None,
-                downloaded: 0,
-                total: 0,
-                speed: 0.0,
-                messages: Vec::new(),
-                error: None,
-                verified: None,
-                created: Instant::now(),
-                finished: None,
-            }),
-            cancel: Arc::new(AtomicBool::new(false)),
-        });
+            item.name,
+            item.artist,
+        )?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn enqueue_job_spec(state: &State, spec: JobSpec, name: String, artist: String) -> Result<u64> {
+    let id = state.next_id.fetch_add(1, Ordering::SeqCst);
+    let display_name = if name.is_empty() {
+        spec.mid.clone()
+    } else {
+        name
+    };
+    let album_mid = spec.album_mid.clone();
+    let quality = spec.quality;
+    let preview = spec.preview;
+    let job = Arc::new(Job {
+        id,
+        spec,
+        state: Mutex::new(JobState {
+            name: display_name,
+            artist,
+            album_mid,
+            status: "queued",
+            stage: "等待中…".to_string(),
+            quality,
+            preview,
+            source: String::new(),
+            path: None,
+            url: None,
+            downloaded: 0,
+            total: 0,
+            speed: 0.0,
+            messages: Vec::new(),
+            error: None,
+            verified: None,
+            created: Instant::now(),
+            finished: None,
+        }),
+        cancel: Arc::new(AtomicBool::new(false)),
+    });
+    let queue = state.queue.lock().unwrap_or_else(|e| e.into_inner());
+    state
+        .jobs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, job);
+    if queue.send(id).is_err() {
         state
             .jobs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id, job);
-        if queue.send(id).is_err() {
-            // worker 已退出：别在任务列表里留下永远 queued 的孤儿。
-            state
-                .jobs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
-            bail!("下载队列已关闭");
-        }
-        ids.push(id);
+            .remove(&id);
+        bail!("下载队列已关闭");
     }
-    Ok(ids)
+    Ok(id)
+}
+
+fn retry_job(state: &State, id: u64) -> Result<u64> {
+    let job = state
+        .jobs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .cloned()
+        .context("任务不存在")?;
+    let (name, artist, album_mid) = {
+        let st = job.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(st.status, "queued" | "resolving" | "downloading" | "verifying") {
+            bail!("任务仍在运行中，无需重试");
+        }
+        (st.name.clone(), st.artist.clone(), st.album_mid.clone())
+    };
+    let cfg = current_config(state);
+    enqueue_job_spec(
+        state,
+        JobSpec {
+            mid: job.spec.mid.clone(),
+            album_mid,
+            quality: job.spec.quality,
+            preview: job.spec.preview,
+            no_preview: job.spec.no_preview,
+            mirror: job.spec.mirror.clone(),
+            verify: job.spec.verify,
+            bridge: cfg.bridge,
+            out: cfg.out,
+        },
+        name,
+        artist,
+    )
+}
+
+fn remove_job(state: &State, id: u64) -> Result<bool> {
+    let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(job) = jobs.get(&id) else {
+        return Ok(false);
+    };
+    {
+        let st = job.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(st.status, "queued" | "resolving" | "downloading" | "verifying") {
+            bail!("进行中的任务无法直接删除，请先取消");
+        }
+    }
+    jobs.remove(&id);
+    Ok(true)
 }
 
 fn valid_mid(mid: &str) -> bool {
@@ -900,16 +1484,26 @@ fn job_json(job: &Job) -> Value {
         .as_ref()
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().to_string());
+    let cover_url = if st.album_mid.is_empty() {
+        Value::Null
+    } else {
+        json!(format!("/api/cover/{}", st.album_mid))
+    };
     json!({
         "id": job.id,
         "mid": job.spec.mid,
         "name": st.name,
         "artist": st.artist,
+        "album_mid": st.album_mid,
+        "cover_url": cover_url,
         "requested_quality": job.spec.quality.slug(),
         "quality": st.quality.slug(),
         "quality_label": st.quality.label(),
         "preview": st.preview,
         "requested_preview": job.spec.preview,
+        "no_preview": job.spec.no_preview,
+        "mirror": job.spec.mirror,
+        "verify": job.spec.verify,
         "status": st.status,
         "stage": st.stage,
         "source": st.source,
@@ -964,12 +1558,14 @@ fn open_job_dir(state: &State, id: u64) -> Result<PathBuf> {
         .context("任务还没有文件")?;
     let dir = path.parent().unwrap_or(&path).to_path_buf();
     let dir = dir.canonicalize().context("下载目录不存在")?;
-    let out_root = state
-        .options
+    let job_root = job
+        .spec
         .out
         .canonicalize()
-        .unwrap_or_else(|_| state.options.out.clone());
-    if !dir.starts_with(&out_root) {
+        .unwrap_or_else(|_| job.spec.out.clone());
+    let cur_root = current_config(state).out;
+    let cur_root = cur_root.canonicalize().unwrap_or(cur_root);
+    if !dir.starts_with(&job_root) && !dir.starts_with(&cur_root) {
         bail!("目录路径越界，已拒绝");
     }
     util::open_path(&dir)?;
@@ -984,6 +1580,150 @@ fn clear_finished(state: &State) -> usize {
         !matches!(st.status, "done" | "failed" | "cancelled")
     });
     before - jobs.len()
+}
+
+// ==================== 本地曲库 ====================
+
+struct LibraryItem {
+    name: String,
+    title: String,
+    artist: String,
+    ext: String,
+    size: u64,
+    modified_ms: u128,
+    is_preview: bool,
+}
+
+fn is_audio_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp3" | "flac" | "m4a" | "mp4" | "wav" | "ogg" | "aac"
+    )
+}
+
+fn is_safe_library_filename(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 {
+        return false;
+    }
+    if name.contains('/') || name.contains('\\') || name.contains('\0') || name == "." || name == ".." {
+        return false;
+    }
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(is_audio_ext)
+}
+
+fn parse_library_filename(name: &str) -> (String, String, bool) {
+    let stem = Path::new(name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| name.to_string());
+    let is_preview = stem.ends_with(" [试听60s]");
+    let clean = stem.strip_suffix(" [试听60s]").unwrap_or(&stem).trim();
+    if let Some((artist, title)) = clean.split_once(" - ") {
+        (title.trim().to_string(), artist.trim().to_string(), is_preview)
+    } else {
+        (clean.to_string(), String::new(), is_preview)
+    }
+}
+
+fn scan_library_files(out_dir: &Path) -> Vec<LibraryItem> {
+    let Ok(entries) = std::fs::read_dir(out_dir) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !is_safe_library_filename(&name) {
+            continue;
+        }
+        let ext = Path::new(&name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let (title, artist, is_preview) = parse_library_filename(&name);
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        items.push(LibraryItem {
+            name,
+            title,
+            artist,
+            ext,
+            size: meta.len(),
+            modified_ms,
+            is_preview,
+        });
+    }
+    items.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms).then_with(|| a.name.cmp(&b.name)));
+    items
+}
+
+fn library_json(state: &State) -> Value {
+    let cfg = current_config(state);
+    let items = scan_library_files(&cfg.out);
+    let total_size: u64 = items.iter().map(|i| i.size).sum();
+    let files: Vec<Value> = items
+        .into_iter()
+        .map(|item| {
+            let encoded = util::url_encode(&item.name);
+            json!({
+                "name": item.name,
+                "title": item.title,
+                "artist": item.artist,
+                "ext": item.ext,
+                "size": item.size,
+                "modified_ms": item.modified_ms as u64,
+                "is_preview": item.is_preview,
+                "url": format!("/api/library/file?name={encoded}"),
+                "download_url": format!("/api/library/file?name={encoded}&download=1"),
+            })
+        })
+        .collect();
+    json!({
+        "ok": true,
+        "out_dir": cfg.out.display().to_string(),
+        "total_size": total_size,
+        "count": files.len(),
+        "files": files,
+    })
+}
+
+fn resolve_library_path(state: &State, name: &str) -> Result<PathBuf> {
+    if !is_safe_library_filename(name) {
+        bail!("非法文件名");
+    }
+    let out_dir = current_config(state).out;
+    let out_root = out_dir.canonicalize().context("下载目录不存在")?;
+    let path = out_root.join(name).canonicalize().context("文件不存在")?;
+    if !path.starts_with(&out_root) || path.parent() != Some(out_root.as_path()) {
+        bail!("文件路径越界，已拒绝");
+    }
+    Ok(path)
+}
+
+fn serve_library_file(request: Request, state: &State, name: &str, download: bool) {
+    match resolve_library_path(state, name) {
+        Ok(path) => serve_audio_path(request, &path, download),
+        Err(e) => respond_error(request, 404, format!("{e:#}")),
+    }
+}
+
+fn delete_library_file(state: &State, name: &str) -> Result<()> {
+    let path = resolve_library_path(state, name)?;
+    std::fs::remove_file(&path).with_context(|| format!("删除文件失败: {}", path.display()))?;
+    Ok(())
 }
 
 // ==================== 文件服务（支持 Range） ====================
@@ -1022,15 +1762,21 @@ fn serve_job_file(request: Request, state: &State, id: u64, download: bool) {
             return;
         }
     };
-    let out_root = state
-        .options
+    let job_root = job
+        .spec
         .out
         .canonicalize()
-        .unwrap_or_else(|_| state.options.out.clone());
-    if !path.starts_with(&out_root) {
+        .unwrap_or_else(|_| job.spec.out.clone());
+    let cur_root = current_config(state).out;
+    let cur_root = cur_root.canonicalize().unwrap_or(cur_root);
+    if !path.starts_with(&job_root) && !path.starts_with(&cur_root) {
         respond_error(request, 403, "文件路径越界，已拒绝");
         return;
     }
+    serve_audio_path(request, &path, download);
+}
+
+fn serve_audio_path(request: Request, path: &Path, download: bool) {
     let meta = match std::fs::metadata(&path) {
         Ok(meta) if meta.is_file() => meta,
         Ok(_) => {
@@ -1632,5 +2378,25 @@ mod tests {
         assert!(host_allowed("192.168.1.5:8088"));
         assert!(!host_allowed("evil.example:8088"));
         assert!(!host_allowed("evil.example"));
+    }
+
+    #[test]
+    fn library_filename_validation_and_parsing() {
+        assert!(is_safe_library_filename("周杰伦 - 晴天.mp3"));
+        assert!(is_safe_library_filename("周杰伦 - 晴天 [试听60s].flac"));
+        assert!(!is_safe_library_filename("../secret.mp3"));
+        assert!(!is_safe_library_filename("sub/song.mp3"));
+        assert!(!is_safe_library_filename("notes.txt"));
+        assert!(!is_safe_library_filename(""));
+
+        let (title, artist, preview) = parse_library_filename("周杰伦 - 晴天 [试听60s].mp3");
+        assert_eq!(title, "晴天");
+        assert_eq!(artist, "周杰伦");
+        assert!(preview);
+
+        let (title2, artist2, preview2) = parse_library_filename("SoloTrack.flac");
+        assert_eq!(title2, "SoloTrack");
+        assert_eq!(artist2, "");
+        assert!(!preview2);
     }
 }

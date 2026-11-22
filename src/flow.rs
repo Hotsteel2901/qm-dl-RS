@@ -478,6 +478,7 @@ mod tests {
             name: "晴天".into(),
             artists: vec!["周杰伦".into()],
             album: "叶惠美".into(),
+            album_mid: "000MkMni19ClKG".into(),
             duration: 269,
             size_128: 1,
             size_320: 2,
