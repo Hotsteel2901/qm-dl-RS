@@ -75,6 +75,8 @@ pub struct Options {
     pub quality: Quality,
     pub mirror: String,
     pub verify: bool,
+    pub metadata: bool,
+    pub lyrics: bool,
     pub bridge: Option<String>,
     pub proxy: Option<String>,
     pub insecure: bool,
@@ -280,6 +282,9 @@ struct TuiJob {
     path: Option<PathBuf>,
     url: Option<String>,
     verified: Option<f64>,
+    metadata_written: bool,
+    lyric_path: Option<PathBuf>,
+    lyric_lines: usize,
     error: Option<String>,
     messages: Vec<String>,
     cancel: Arc<AtomicBool>,
@@ -310,6 +315,9 @@ impl TuiJob {
             path: None,
             url: None,
             verified: None,
+            metadata_written: false,
+            lyric_path: None,
+            lyric_lines: 0,
             error: None,
             messages: Vec::new(),
             cancel,
@@ -503,6 +511,8 @@ struct JobRequest {
     no_preview: bool,
     mirror: String,
     verify: bool,
+    metadata: bool,
+    lyrics: bool,
     bridge: Option<String>,
     anon: bool,
     cookie: Option<String>,
@@ -562,10 +572,20 @@ enum JobUpdate {
     Verified {
         actual: f64,
     },
+    MetadataWritten {
+        cover: bool,
+        lyrics: bool,
+    },
+    LyricsSaved {
+        path: PathBuf,
+        lines: usize,
+    },
     Finished {
         path: PathBuf,
         bytes: u64,
         verified: Option<f64>,
+        metadata_written: bool,
+        lyric_path: Option<PathBuf>,
     },
     Cancelled,
     Failed(String),
@@ -626,6 +646,8 @@ fn run_job(req: JobRequest, event_tx: &Sender<WorkerEvent>) {
             mirror: req.mirror.clone(),
             bridge: req.bridge.clone(),
             verify: req.verify,
+            metadata: req.metadata,
+            lyrics: req.lyrics,
             cancel: Some(req.cancel.clone()),
         };
         let mut meter = flow::SpeedMeter::new();
@@ -659,6 +681,12 @@ fn run_job(req: JobRequest, event_tx: &Sender<WorkerEvent>) {
             }
             flow::FlowEvent::Saved { bytes, .. } => send(JobUpdate::Saved { bytes }),
             flow::FlowEvent::Verified { actual, .. } => send(JobUpdate::Verified { actual }),
+            flow::FlowEvent::MetadataWritten { cover, lyrics } => {
+                send(JobUpdate::MetadataWritten { cover, lyrics })
+            }
+            flow::FlowEvent::LyricsSaved { path, lines } => {
+                send(JobUpdate::LyricsSaved { path, lines })
+            }
         };
         flow::execute(&client, &song, &request, &mut on_event)
     })();
@@ -668,16 +696,22 @@ fn run_job(req: JobRequest, event_tx: &Sender<WorkerEvent>) {
             path,
             bytes,
             verified,
+            metadata_written,
+            lyric_path,
             ..
         }) => send(JobUpdate::Finished {
             path,
             bytes,
             verified,
+            metadata_written,
+            lyric_path,
         }),
         Ok(flow::Outcome::DryRun { path, .. }) => send(JobUpdate::Finished {
             path,
             bytes: 0,
             verified: None,
+            metadata_written: false,
+            lyric_path: None,
         }),
         Err(e) => {
             if e.downcast_ref::<Cancelled>().is_some() {
@@ -710,6 +744,8 @@ struct App {
     preview_only: bool,
     no_preview: bool,
     verify: bool,
+    metadata: bool,
+    lyrics: bool,
     searching: bool,
     toast: Option<Toast>,
     last_hint: String,
@@ -731,6 +767,8 @@ impl App {
         let mirror = options.mirror.clone();
         let quality = options.quality;
         let verify = options.verify;
+        let metadata = options.metadata;
+        let lyrics = options.lyrics;
         Ok(Self {
             options,
             auth,
@@ -750,6 +788,8 @@ impl App {
             preview_only: false,
             no_preview: false,
             verify,
+            metadata,
+            lyrics,
             searching: false,
             toast: None,
             last_hint: "输入歌名、歌手或 QQ音乐链接，Enter 搜索 · 支持鼠标点击与滚轮".to_string(),
@@ -897,10 +937,36 @@ impl App {
                     }
                 }
                 JobUpdate::Verified { actual } => job.verified = Some(actual),
+                JobUpdate::MetadataWritten { cover, lyrics } => {
+                    job.metadata_written = true;
+                    let mut extras = Vec::new();
+                    if cover {
+                        extras.push("封面");
+                    }
+                    if lyrics {
+                        extras.push("内嵌歌词");
+                    }
+                    let msg = if extras.is_empty() {
+                        "已写入歌曲元数据".to_string()
+                    } else {
+                        format!("已写入歌曲元数据（含{}）", extras.join("、"))
+                    };
+                    job.push_message(msg.clone());
+                    hint = Some(msg);
+                }
+                JobUpdate::LyricsSaved { path, lines } => {
+                    job.lyric_path = Some(path.clone());
+                    job.lyric_lines = lines;
+                    let msg = format!("已保存逐行歌词: {}（{lines} 行）", path.display());
+                    job.push_message(msg.clone());
+                    hint = Some(msg);
+                }
                 JobUpdate::Finished {
                     path,
                     bytes,
                     verified,
+                    metadata_written,
+                    lyric_path,
                 } => {
                     job.status = JobStatus::Done;
                     job.path = Some(path.clone());
@@ -909,6 +975,12 @@ impl App {
                         job.total = bytes;
                     }
                     job.verified = verified;
+                    if metadata_written {
+                        job.metadata_written = true;
+                    }
+                    if lyric_path.is_some() {
+                        job.lyric_path = lyric_path;
+                    }
                     job.speed = 0.0;
                     let skipped = job.messages.iter().any(|m| m.starts_with("已存在，跳过"));
                     toast = Some(if skipped {
@@ -1196,6 +1268,28 @@ impl App {
                     },
                 );
             }
+            KeyCode::Char('M') => {
+                self.metadata = !self.metadata;
+                self.set_toast(
+                    ToastLevel::Info,
+                    if self.metadata {
+                        "歌曲元数据写入（标签+封面）: 已开启"
+                    } else {
+                        "歌曲元数据写入（标签+封面）: 已关闭"
+                    },
+                );
+            }
+            KeyCode::Char('y') => {
+                self.lyrics = !self.lyrics;
+                self.set_toast(
+                    ToastLevel::Info,
+                    if self.lyrics {
+                        "逐行歌词下载 (.lrc): 已开启"
+                    } else {
+                        "逐行歌词下载 (.lrc): 已关闭"
+                    },
+                );
+            }
             KeyCode::Char('o') => {
                 self.popup = Some(Popup::OutDir(TextInput::new(
                     self.options.out.display().to_string(),
@@ -1406,14 +1500,7 @@ impl App {
                     mid: mid.clone(),
                     media_mid: mid.clone(),
                     name: mid.clone(),
-                    artists: Vec::new(),
-                    album: String::new(),
-                    album_mid: String::new(),
-                    duration: 0,
-                    size_128: 0,
-                    size_320: 0,
-                    size_flac: 0,
-                    preview_size: 0,
+                    ..Default::default()
                 };
                 self.push_history(&keyword);
                 self.enqueue_song(&placeholder, self.quality, self.preview_only);
@@ -1657,6 +1744,8 @@ impl App {
             no_preview: self.no_preview,
             mirror: self.mirror.clone(),
             verify: self.verify,
+            metadata: self.metadata,
+            lyrics: self.lyrics,
             bridge: self.options.bridge.clone(),
             anon: self.options.anon,
             cookie: self.options.cookie.clone(),
@@ -1730,13 +1819,7 @@ impl App {
             } else {
                 job.artist.split('/').map(str::to_string).collect()
             },
-            album: String::new(),
-            album_mid: String::new(),
-            duration: 0,
-            size_128: 0,
-            size_320: 0,
-            size_flac: 0,
-            preview_size: 0,
+            ..Default::default()
         };
         let q = job.requested_quality;
         let p = job.requested_preview;
@@ -1942,6 +2025,18 @@ impl App {
         if !self.verify {
             brand_spans.push(Span::raw(" "));
             brand_spans.push(pill("免校验", FG_DIM, BG_PILL));
+        }
+        brand_spans.push(Span::raw(" "));
+        if self.metadata {
+            brand_spans.push(pill("元数据", ACCENT_BRIGHT, BG_PILL));
+        } else {
+            brand_spans.push(pill("无元数据", FG_DIM, BG_PILL));
+        }
+        brand_spans.push(Span::raw(" "));
+        if self.lyrics {
+            brand_spans.push(pill("歌词", FG_CYAN, BG_PILL));
+        } else {
+            brand_spans.push(pill("无歌词", FG_DIM, BG_PILL));
         }
         if self.options.bridge.is_some() {
             brand_spans.push(Span::raw(" "));
@@ -2561,6 +2656,7 @@ impl App {
             )),
             help_row("t / m", "切换音质（128→320→FLAC）/ 匿名镜像源"),
             help_row("v / f / V", "仅试听 60s / 禁止回落试听 / 开关时长校验"),
+            help_row("M / y", "开关写入元数据（标签+封面）/ 下载逐行歌词 (.lrc)"),
             help_row("L / r / o", "扫码登录 / 刷新本地 Cookie / 修改下载目录"),
             help_row("q / Ctrl+C", "退出（有任务进行中时会确认）/ 立即退出"),
             Line::from(""),
@@ -2769,6 +2865,26 @@ impl App {
             lines.push(Line::from(vec![
                 Span::styled("时长校验: ", Style::default().fg(FG_DIM)),
                 Span::styled(format!("{v:.1}s ✓"), Style::default().fg(ACCENT_BRIGHT)),
+            ]));
+        }
+        if job.metadata_written {
+            lines.push(Line::from(vec![
+                Span::styled("元数据: ", Style::default().fg(FG_DIM)),
+                Span::styled("已写入标签与封面 ✓", Style::default().fg(ACCENT_BRIGHT)),
+            ]));
+        }
+        if let Some(lrc) = &job.lyric_path {
+            let line_note = if job.lyric_lines > 0 {
+                format!("（{} 行）", job.lyric_lines)
+            } else {
+                String::new()
+            };
+            lines.push(Line::from(vec![
+                Span::styled("逐行歌词: ", Style::default().fg(FG_DIM)),
+                Span::styled(
+                    format!("{}{line_note}", lrc.display()),
+                    Style::default().fg(FG_CYAN),
+                ),
             ]));
         }
         if let Some(err) = &job.error {
@@ -3087,6 +3203,8 @@ mod tests {
             quality: Quality::Mp3_320,
             mirror: "auto".to_string(),
             verify: true,
+            metadata: true,
+            lyrics: true,
             bridge: None,
             proxy: None,
             insecure: false,
@@ -3095,6 +3213,22 @@ mod tests {
             cookie_file: None,
         };
         App::new(options, Auth::anonymous()).expect("app")
+    }
+
+    #[test]
+    fn metadata_and_lyrics_hotkeys_toggle_flags() {
+        let mut app = test_app();
+        app.focus = Focus::Results;
+        assert!(app.metadata);
+        assert!(app.lyrics);
+        app.on_key(KeyEvent::new(KeyCode::Char('M'), KeyModifiers::SHIFT));
+        assert!(!app.metadata);
+        app.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(!app.lyrics);
+        app.on_key(KeyEvent::new(KeyCode::Char('M'), KeyModifiers::SHIFT));
+        app.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(app.metadata);
+        assert!(app.lyrics);
     }
 
     #[test]

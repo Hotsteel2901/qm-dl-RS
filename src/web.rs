@@ -47,6 +47,8 @@ pub struct Options {
     pub bridge: Option<String>,
     pub mirror: String,
     pub verify: bool,
+    pub metadata: bool,
+    pub lyrics: bool,
     pub proxy: Option<String>,
     pub insecure: bool,
     pub anon: bool,
@@ -62,6 +64,8 @@ struct RuntimeConfig {
     quality: Quality,
     mirror: String,
     verify: bool,
+    metadata: bool,
+    lyrics: bool,
     bridge: Option<String>,
 }
 
@@ -73,6 +77,8 @@ struct JobSpec {
     no_preview: bool,
     mirror: String,
     verify: bool,
+    metadata: bool,
+    lyrics: bool,
     bridge: Option<String>,
     out: PathBuf,
 }
@@ -94,6 +100,9 @@ struct JobState {
     messages: Vec<String>,
     error: Option<String>,
     verified: Option<f64>,
+    metadata_written: bool,
+    lyric_path: Option<PathBuf>,
+    lyric_lines: usize,
     created: Instant,
     finished: Option<Instant>,
 }
@@ -142,6 +151,8 @@ pub fn serve(options: Options) -> Result<()> {
         quality: options.quality,
         mirror: options.mirror.clone(),
         verify: options.verify,
+        metadata: options.metadata,
+        lyrics: options.lyrics,
         bridge: options.bridge.clone(),
     };
     let state = Arc::new(State {
@@ -209,6 +220,12 @@ fn print_startup(state: &State) {
     println!("  {} {}", crate::ui::label("下载目录"), o.out.display());
     println!("  {} {}", crate::ui::label("默认音质"), o.quality.label());
     println!("  {} {}", crate::ui::label("匿名镜像"), o.mirror);
+    println!(
+        "  {} {} / {}",
+        crate::ui::label("附加下载"),
+        if o.metadata { "元数据写入" } else { "跳过元数据" },
+        if o.lyrics { "逐行歌词 (.lrc)" } else { "跳过歌词" }
+    );
     if let Some(bridge) = &o.bridge {
         println!("  {} {}", crate::ui::label("票据桥"), bridge);
     }
@@ -311,6 +328,8 @@ fn run_job(state: &State, job: &Arc<Job>) {
             mirror: job.spec.mirror.clone(),
             bridge: job.spec.bridge.clone(),
             verify: job.spec.verify,
+            metadata: job.spec.metadata,
+            lyrics: job.spec.lyrics,
             cancel: Some(job.cancel.clone()),
         };
         let mut meter = flow::SpeedMeter::new();
@@ -363,11 +382,35 @@ fn run_job(state: &State, job: &Arc<Job>) {
                         st.total = bytes;
                     }
                     st.speed = 0.0;
-                    st.stage = "下载完成，校验时长…".to_string();
+                    st.stage = "下载完成，校验与处理元数据…".to_string();
                 }
                 FlowEvent::Verified { actual, .. } => {
                     st.verified = Some(actual);
                     st.stage = "时长校验通过".to_string();
+                }
+                FlowEvent::MetadataWritten { cover, lyrics } => {
+                    st.metadata_written = true;
+                    let mut extras = Vec::new();
+                    if cover {
+                        extras.push("封面");
+                    }
+                    if lyrics {
+                        extras.push("内嵌歌词");
+                    }
+                    let msg = if extras.is_empty() {
+                        "已写入歌曲元数据".to_string()
+                    } else {
+                        format!("已写入歌曲元数据（含{}）", extras.join("、"))
+                    };
+                    st.stage = msg.clone();
+                    push_message(&mut st, msg, Level::Info);
+                }
+                FlowEvent::LyricsSaved { path, lines } => {
+                    let msg = format!("已保存逐行歌词: {}（{lines} 行）", path.display());
+                    st.lyric_path = Some(path);
+                    st.lyric_lines = lines;
+                    st.stage = msg.clone();
+                    push_message(&mut st, msg, Level::Info);
                 }
             }
         };
@@ -382,6 +425,8 @@ fn run_job(state: &State, job: &Arc<Job>) {
             source,
             preview,
             verified,
+            metadata_written,
+            lyric_path,
         }) => {
             let mut st = job.state.lock().unwrap_or_else(|e| e.into_inner());
             st.status = "done";
@@ -395,6 +440,12 @@ fn run_job(state: &State, job: &Arc<Job>) {
             st.source = source;
             st.preview = preview;
             st.verified = verified;
+            if metadata_written {
+                st.metadata_written = true;
+            }
+            if lyric_path.is_some() {
+                st.lyric_path = lyric_path;
+            }
             st.speed = 0.0;
             st.finished = Some(Instant::now());
         }
@@ -524,14 +575,25 @@ fn handle(state: Arc<State>, mut request: Request) {
             respond_json(request, status, value);
         }
         (Method::Get, path) if path.starts_with("/api/song/") => {
-            let mid = &path["/api/song/".len()..];
-            let value = song_detail_json(&state, mid);
-            let status = if value.get("ok").and_then(Value::as_bool) == Some(true) {
-                200
+            if let Some(mid) = path
+                .strip_prefix("/api/song/")
+                .and_then(|s| s.strip_suffix("/lyric"))
+            {
+                serve_remote_lyric(request, &state, mid, &query);
             } else {
-                400
-            };
-            respond_json(request, status, value);
+                let mid = &path["/api/song/".len()..];
+                let value = song_detail_json(&state, mid);
+                let status = if value.get("ok").and_then(Value::as_bool) == Some(true) {
+                    200
+                } else {
+                    400
+                };
+                respond_json(request, status, value);
+            }
+        }
+        (Method::Get, path) if path.starts_with("/api/lyric/") => {
+            let mid = &path["/api/lyric/".len()..];
+            serve_remote_lyric(request, &state, mid, &query);
         }
         (Method::Get | Method::Head, path) if path.starts_with("/api/cover/") => {
             let album_mid = &path["/api/cover/".len()..];
@@ -557,6 +619,10 @@ fn handle(state: Arc<State>, mut request: Request) {
         (Method::Get | Method::Head, "/api/library/file") => {
             let name = query.get("name").map(String::as_str).unwrap_or("");
             serve_library_file(request, &state, name, query.contains_key("download"));
+        }
+        (Method::Get | Method::Head, "/api/library/lyric") => {
+            let name = query.get("name").map(String::as_str).unwrap_or("");
+            serve_library_lyric(request, &state, name, &query);
         }
         (Method::Delete, "/api/library/file") => {
             if let Err(e) = check_same_origin(&request) {
@@ -743,6 +809,8 @@ fn handle(state: Arc<State>, mut request: Request) {
         (Method::Get | Method::Head, path) if path.starts_with("/api/jobs/") => {
             if let Some(id) = parse_job_id(path, "/file") {
                 serve_job_file(request, &state, id, query.contains_key("download"));
+            } else if let Some(id) = parse_job_id(path, "/lyric") {
+                serve_job_lyric(request, &state, id, &query);
             } else if let Some(id) = parse_job_id(path, "") {
                 match job_json_by_id(&state, id) {
                     Some(value) => respond_json(request, 200, json!({"ok": true, "job": value})),
@@ -833,6 +901,8 @@ fn config_json(state: &State) -> Value {
         "default_quality_label": cfg.quality.label(),
         "mirror": cfg.mirror,
         "verify": cfg.verify,
+        "metadata": cfg.metadata,
+        "lyrics": cfg.lyrics,
         "bridge": cfg.bridge,
     })
 }
@@ -868,6 +938,12 @@ fn update_config(state: &State, body: &Value) -> Result<Value> {
     if let Some(v) = body.get("verify").and_then(Value::as_bool) {
         cfg.verify = v;
     }
+    if let Some(v) = body.get("metadata").and_then(Value::as_bool) {
+        cfg.metadata = v;
+    }
+    if let Some(v) = body.get("lyrics").and_then(Value::as_bool) {
+        cfg.lyrics = v;
+    }
     if let Some(bridge_val) = body.get("bridge") {
         match bridge_val {
             Value::Null => cfg.bridge = None,
@@ -893,6 +969,8 @@ fn update_config(state: &State, body: &Value) -> Result<Value> {
         "default_quality_label": snapshot.quality.label(),
         "mirror": snapshot.mirror,
         "verify": snapshot.verify,
+        "metadata": snapshot.metadata,
+        "lyrics": snapshot.lyrics,
         "bridge": snapshot.bridge,
     }))
 }
@@ -932,6 +1010,8 @@ fn health_json(state: &State) -> Value {
         "default_quality_label": cfg.quality.label(),
         "mirror": cfg.mirror,
         "verify": cfg.verify,
+        "metadata": cfg.metadata,
+        "lyrics": cfg.lyrics,
         "stats": {
             "total": total_jobs,
             "active": active_jobs,
@@ -993,6 +1073,67 @@ fn song_detail_json(state: &State, raw_mid: &str) -> Value {
     match result {
         Ok(song) => json!({"ok": true, "song": song_json(&song)}),
         Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
+    }
+}
+
+fn serve_remote_lyric(
+    request: Request,
+    state: &State,
+    raw_mid: &str,
+    query: &HashMap<String, String>,
+) {
+    let mid = util::parse_mid(raw_mid);
+    if !valid_mid(&mid) {
+        respond_error(request, 400, format!("非法 songmid: {mid}"));
+        return;
+    }
+    let result = (|| -> Result<Option<crate::lyric::LyricData>> {
+        let auth = load_auth(&state.options)?;
+        let client = QqClient::new(auth, state.options.proxy.as_deref(), state.options.insecure)?;
+        crate::lyric::fetch(&client, &mid)
+    })();
+    let download = query.contains_key("download");
+    let raw_lrc = download || query.get("format").map(String::as_str) == Some("lrc");
+    match result {
+        Ok(Some(data)) => {
+            if raw_lrc {
+                let raw_name = query
+                    .get("name")
+                    .map(|s| util::sanitize(s))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| mid.clone());
+                let file_name = if raw_name.to_ascii_lowercase().ends_with(".lrc") {
+                    raw_name
+                } else {
+                    format!("{raw_name}.lrc")
+                };
+                respond_lrc_text(request, &data.lrc, &file_name, download);
+            } else {
+                respond_json(request, 200, data.to_json(&mid));
+            }
+        }
+        Ok(None) => {
+            if raw_lrc {
+                respond_error(request, 404, "该曲目暂无可用歌词");
+            } else {
+                respond_json(
+                    request,
+                    200,
+                    json!({
+                        "ok": true,
+                        "mid": mid,
+                        "has_lyric": false,
+                        "has_trans": false,
+                        "line_count": 0,
+                        "lyric": "",
+                        "trans": "",
+                        "lrc": "",
+                        "lines": [],
+                    }),
+                );
+            }
+        }
+        Err(e) => respond_error(request, 502, format!("{e:#}")),
     }
 }
 
@@ -1108,6 +1249,8 @@ fn resolve_stream_json(state: &State, body: &Value) -> Result<Value> {
         mirror,
         bridge: cfg.bridge,
         verify: false,
+        metadata: false,
+        lyrics: false,
         cancel: None,
     };
     let mut resolved_quality = quality;
@@ -1217,10 +1360,15 @@ fn song_json(song: &Song) -> Value {
         "songmid": song.mid,
         "media_mid": song.media_mid,
         "name": song.name,
+        "subtitle": song.subtitle,
         "artists": song.artists,
         "artist": song.artist_str(),
         "album": song.album,
         "album_mid": song.album_mid,
+        "release_date": song.release_date,
+        "year": song.year(),
+        "track_number": song.track_number,
+        "disc_number": song.disc_number,
         "cover_url": cover_url,
         "remote_cover_url": song.cover_url(),
         "duration": song.duration,
@@ -1266,6 +1414,14 @@ fn create_jobs(state: &State, body: &Value) -> Result<Vec<u64>> {
         .get("verify")
         .and_then(Value::as_bool)
         .unwrap_or(cfg.verify);
+    let metadata = body
+        .get("metadata")
+        .and_then(Value::as_bool)
+        .unwrap_or(cfg.metadata);
+    let lyrics = body
+        .get("lyrics")
+        .and_then(Value::as_bool)
+        .unwrap_or(cfg.lyrics);
 
     let songs = body
         .get("songs")
@@ -1339,6 +1495,8 @@ fn create_jobs(state: &State, body: &Value) -> Result<Vec<u64>> {
                 no_preview,
                 mirror: mirror.clone(),
                 verify,
+                metadata,
+                lyrics,
                 bridge: cfg.bridge.clone(),
                 out: cfg.out.clone(),
             },
@@ -1380,6 +1538,9 @@ fn enqueue_job_spec(state: &State, spec: JobSpec, name: String, artist: String) 
             messages: Vec::new(),
             error: None,
             verified: None,
+            metadata_written: false,
+            lyric_path: None,
+            lyric_lines: 0,
             created: Instant::now(),
             finished: None,
         }),
@@ -1428,6 +1589,8 @@ fn retry_job(state: &State, id: u64) -> Result<u64> {
             no_preview: job.spec.no_preview,
             mirror: job.spec.mirror.clone(),
             verify: job.spec.verify,
+            metadata: job.spec.metadata,
+            lyrics: job.spec.lyrics,
             bridge: cfg.bridge,
             out: cfg.out,
         },
@@ -1489,6 +1652,16 @@ fn job_json(job: &Job) -> Value {
     } else {
         json!(format!("/api/cover/{}", st.album_mid))
     };
+    let lyric_file_name = st
+        .lyric_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().to_string());
+    let lyric_url = if st.lyric_path.is_some() {
+        json!(format!("/api/jobs/{}/lyric", job.id))
+    } else {
+        Value::Null
+    };
     json!({
         "id": job.id,
         "mid": job.spec.mid,
@@ -1504,6 +1677,13 @@ fn job_json(job: &Job) -> Value {
         "no_preview": job.spec.no_preview,
         "mirror": job.spec.mirror,
         "verify": job.spec.verify,
+        "metadata": job.spec.metadata,
+        "lyrics": job.spec.lyrics,
+        "metadata_written": st.metadata_written,
+        "lyric_path": st.lyric_path.as_ref().map(|p| p.display().to_string()),
+        "lyric_file_name": lyric_file_name,
+        "lyric_lines": st.lyric_lines,
+        "lyric_url": lyric_url,
         "status": st.status,
         "stage": st.stage,
         "source": st.source,
@@ -1588,6 +1768,11 @@ struct LibraryItem {
     name: String,
     title: String,
     artist: String,
+    album: String,
+    year: Option<u32>,
+    has_cover: bool,
+    has_tags: bool,
+    lyric_name: Option<String>,
     ext: String,
     size: u64,
     modified_ms: u128,
@@ -1612,6 +1797,19 @@ fn is_safe_library_filename(name: &str) -> bool {
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(is_audio_ext)
+}
+
+fn is_safe_lyric_filename(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 {
+        return false;
+    }
+    if name.contains('/') || name.contains('\\') || name.contains('\0') || name == "." || name == ".." {
+        return false;
+    }
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("lrc"))
 }
 
 fn parse_library_filename(name: &str) -> (String, String, bool) {
@@ -1649,7 +1847,37 @@ fn scan_library_files(out_dir: &Path) -> Vec<LibraryItem> {
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let (title, artist, is_preview) = parse_library_filename(&name);
+        let (fallback_title, fallback_artist, is_preview) = parse_library_filename(&name);
+        let entry_path = entry.path();
+        let tag_summary = crate::metadata::read_summary(&entry_path);
+        let has_tags = tag_summary
+            .as_ref()
+            .is_some_and(|t| t.title.is_some() || t.artist.is_some() || t.album.is_some());
+        let title = tag_summary
+            .as_ref()
+            .and_then(|t| t.title.clone())
+            .unwrap_or(fallback_title);
+        let artist = tag_summary
+            .as_ref()
+            .and_then(|t| t.artist.clone())
+            .unwrap_or(fallback_artist);
+        let album = tag_summary
+            .as_ref()
+            .and_then(|t| t.album.clone())
+            .unwrap_or_default();
+        let year = tag_summary.as_ref().and_then(|t| t.year);
+        let has_cover = tag_summary.as_ref().is_some_and(|t| t.has_cover);
+
+        let lrc_path = crate::lyric::lyric_path_for(&entry_path);
+        let lyric_name = lrc_path
+            .is_file()
+            .then(|| {
+                lrc_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+            })
+            .flatten();
+
         let modified_ms = meta
             .modified()
             .ok()
@@ -1660,6 +1888,11 @@ fn scan_library_files(out_dir: &Path) -> Vec<LibraryItem> {
             name,
             title,
             artist,
+            album,
+            year,
+            has_cover,
+            has_tags,
+            lyric_name,
             ext,
             size: meta.len(),
             modified_ms,
@@ -1678,10 +1911,29 @@ fn library_json(state: &State) -> Value {
         .into_iter()
         .map(|item| {
             let encoded = util::url_encode(&item.name);
+            let has_lyric = item.lyric_name.is_some();
+            let (lyric_url, lyric_download_url) = match &item.lyric_name {
+                Some(lrc) => {
+                    let enc_lrc = util::url_encode(lrc);
+                    (
+                        json!(format!("/api/library/lyric?name={enc_lrc}")),
+                        json!(format!("/api/library/lyric?name={enc_lrc}&download=1")),
+                    )
+                }
+                None => (Value::Null, Value::Null),
+            };
             json!({
                 "name": item.name,
                 "title": item.title,
                 "artist": item.artist,
+                "album": item.album,
+                "year": item.year,
+                "has_cover": item.has_cover,
+                "has_tags": item.has_tags,
+                "has_lyric": has_lyric,
+                "lyric_name": item.lyric_name,
+                "lyric_url": lyric_url,
+                "lyric_download_url": lyric_download_url,
                 "ext": item.ext,
                 "size": item.size,
                 "modified_ms": item.modified_ms as u64,
@@ -1713,9 +1965,45 @@ fn resolve_library_path(state: &State, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn resolve_library_lyric_path(state: &State, name: &str) -> Result<PathBuf> {
+    let lrc_name = if is_safe_lyric_filename(name) {
+        name.to_string()
+    } else if is_safe_library_filename(name) {
+        Path::new(name)
+            .with_extension("lrc")
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .context("非法文件名")?
+    } else {
+        bail!("非法歌词文件名");
+    };
+    let out_dir = current_config(state).out;
+    let out_root = out_dir.canonicalize().context("下载目录不存在")?;
+    let path = out_root
+        .join(&lrc_name)
+        .canonicalize()
+        .context("歌词文件不存在")?;
+    if !path.starts_with(&out_root) || path.parent() != Some(out_root.as_path()) {
+        bail!("文件路径越界，已拒绝");
+    }
+    Ok(path)
+}
+
 fn serve_library_file(request: Request, state: &State, name: &str, download: bool) {
     match resolve_library_path(state, name) {
         Ok(path) => serve_audio_path(request, &path, download),
+        Err(e) => respond_error(request, 404, format!("{e:#}")),
+    }
+}
+
+fn serve_library_lyric(
+    request: Request,
+    state: &State,
+    name: &str,
+    query: &HashMap<String, String>,
+) {
+    match resolve_library_lyric_path(state, name) {
+        Ok(path) => serve_local_lyric_path(request, &path, "", query),
         Err(e) => respond_error(request, 404, format!("{e:#}")),
     }
 }
@@ -1774,6 +2062,116 @@ fn serve_job_file(request: Request, state: &State, id: u64, download: bool) {
         return;
     }
     serve_audio_path(request, &path, download);
+}
+
+fn serve_job_lyric(
+    request: Request,
+    state: &State,
+    id: u64,
+    query: &HashMap<String, String>,
+) {
+    let job = match state
+        .jobs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .cloned()
+    {
+        Some(job) => job,
+        None => {
+            respond_error(request, 404, "任务不存在");
+            return;
+        }
+    };
+    let lrc_path = {
+        let st = job.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.lyric_path
+            .clone()
+            .or_else(|| st.path.as_deref().map(crate::lyric::lyric_path_for))
+    };
+    let Some(path) = lrc_path else {
+        respond_error(request, 404, "任务还没有歌词文件");
+        return;
+    };
+    let path = match path.canonicalize() {
+        Ok(path) => path,
+        Err(_) => {
+            respond_error(request, 404, "歌词文件不存在");
+            return;
+        }
+    };
+    let job_root = job
+        .spec
+        .out
+        .canonicalize()
+        .unwrap_or_else(|_| job.spec.out.clone());
+    let cur_root = current_config(state).out;
+    let cur_root = cur_root.canonicalize().unwrap_or(cur_root);
+    if !path.starts_with(&job_root) && !path.starts_with(&cur_root) {
+        respond_error(request, 403, "文件路径越界，已拒绝");
+        return;
+    }
+    serve_local_lyric_path(request, &path, &job.spec.mid, query);
+}
+
+fn serve_local_lyric_path(
+    request: Request,
+    path: &Path,
+    mid: &str,
+    query: &HashMap<String, String>,
+) {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            respond_error(request, 404, format!("读取歌词文件失败: {e}"));
+            return;
+        }
+    };
+    if query.get("format").map(String::as_str) == Some("json") {
+        let data = crate::lyric::parse_lrc_file(&text);
+        respond_json(request, 200, data.to_json(mid));
+        return;
+    }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "lyrics.lrc".to_string());
+    respond_lrc_text(request, &text, &file_name, query.contains_key("download"));
+}
+
+fn respond_lrc_text(request: Request, lrc: &str, file_name: &str, download: bool) {
+    let ascii_name: String = file_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let disposition = if download { "attachment" } else { "inline" };
+    let body = if lrc.ends_with('\n') {
+        lrc.as_bytes().to_vec()
+    } else {
+        format!("{lrc}\n").into_bytes()
+    };
+    respond_bytes(
+        request,
+        200,
+        "text/plain; charset=utf-8",
+        body,
+        vec![
+            header("Cache-Control", "no-store"),
+            header(
+                "Content-Disposition",
+                &format!(
+                    "{disposition}; filename=\"{ascii_name}\"; filename*=UTF-8''{}",
+                    util::url_encode(file_name)
+                ),
+            ),
+        ],
+    );
 }
 
 fn serve_audio_path(request: Request, path: &Path, download: bool) {
@@ -2388,6 +2786,10 @@ mod tests {
         assert!(!is_safe_library_filename("sub/song.mp3"));
         assert!(!is_safe_library_filename("notes.txt"));
         assert!(!is_safe_library_filename(""));
+        assert!(is_safe_lyric_filename("周杰伦 - 晴天.lrc"));
+        assert!(!is_safe_lyric_filename("../secret.lrc"));
+        assert!(!is_safe_lyric_filename("周杰伦 - 晴天.mp3"));
+        assert_eq!(parse_job_id("/api/jobs/12/lyric", "/lyric"), Some(12));
 
         let (title, artist, preview) = parse_library_filename("周杰伦 - 晴天 [试听60s].mp3");
         assert_eq!(title, "晴天");

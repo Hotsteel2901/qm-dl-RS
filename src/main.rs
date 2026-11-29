@@ -4,6 +4,8 @@ mod bridge;
 mod download;
 mod flow;
 mod login;
+mod lyric;
+mod metadata;
 mod mirror;
 mod probe;
 mod tui;
@@ -67,6 +69,14 @@ struct Cli {
     /// 跳过下载后的整曲时长校验
     #[arg(long, global = true)]
     no_verify: bool,
+
+    /// 跳过将歌曲元数据（标题/歌手/专辑/封面）写入音频文件
+    #[arg(long, global = true)]
+    no_metadata: bool,
+
+    /// 跳过一并下载逐行歌词（.lrc）
+    #[arg(long, global = true)]
+    no_lyrics: bool,
 
     /// 不指定子命令时：交互式终端进入 TUI，非交互环境打印帮助。
     #[command(subcommand)]
@@ -213,6 +223,18 @@ enum CliCommand {
         timeout: u64,
     },
 
+    /// 获取歌曲逐行歌词（LRC / JSON），支持直接输出或保存为 .lrc 文件
+    Lyric {
+        /// 歌曲 ID 或 QQ音乐歌曲链接
+        song: String,
+        /// 输出 .lrc 文件路径（省略时打印到终端）
+        #[arg(short = 'o', long)]
+        out: Option<PathBuf>,
+        /// 以 JSON 输出（含逐行时间戳与翻译）
+        #[arg(long)]
+        json: bool,
+    },
+
     /// 查看 Cookie/登录状态
     Auth,
 }
@@ -220,6 +242,8 @@ enum CliCommand {
 struct Opts {
     mirror: String,
     verify: bool,
+    metadata: bool,
+    lyrics: bool,
     bridge: Option<String>,
 }
 
@@ -274,6 +298,8 @@ fn run() -> Result<()> {
     let opts = Opts {
         mirror: cli.mirror.clone(),
         verify: !cli.no_verify,
+        metadata: !cli.no_metadata,
+        lyrics: !cli.no_lyrics,
         bridge: None,
     };
 
@@ -345,6 +371,8 @@ fn run() -> Result<()> {
             quality,
             mirror: cli.mirror,
             verify: !cli.no_verify,
+            metadata: !cli.no_metadata,
+            lyrics: !cli.no_lyrics,
             bridge,
             proxy: cli.proxy,
             insecure: cli.insecure,
@@ -369,6 +397,8 @@ fn run() -> Result<()> {
             bridge,
             mirror: cli.mirror,
             verify: !cli.no_verify,
+            metadata: !cli.no_metadata,
+            lyrics: !cli.no_lyrics,
             proxy: cli.proxy,
             insecure: cli.insecure,
             anon: cli.anon,
@@ -540,6 +570,50 @@ fn run() -> Result<()> {
             print_auth(&auth);
             Ok(())
         }
+
+        CliCommand::Lyric { song, out, json } => {
+            let client = QqClient::new(auth, cli.proxy.as_deref(), cli.insecure)?;
+            let mid = util::parse_mid(&song);
+            let Some(data) = lyric::fetch(&client, &mid)? else {
+                bail!("歌曲 {mid} 暂无可用歌词");
+            };
+            if let Some(path) = out {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                let content = if data.lrc.ends_with('\n') {
+                    data.lrc.clone()
+                } else {
+                    format!("{}\n", data.lrc)
+                };
+                std::fs::write(&path, content.as_bytes())?;
+                if json {
+                    let mut val = data.to_json(&mid);
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert(
+                            "path".to_string(),
+                            serde_json::json!(path.display().to_string()),
+                        );
+                    }
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                } else {
+                    println!(
+                        "  {} {}（{} 行{}）",
+                        ui::done("歌词已保存"),
+                        path.display(),
+                        data.lines.len(),
+                        if data.has_trans { "，含翻译" } else { "" }
+                    );
+                }
+            } else if json {
+                println!("{}", serde_json::to_string_pretty(&data.to_json(&mid))?);
+            } else {
+                println!("{}", data.lrc);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -594,6 +668,8 @@ fn download_song(
         mirror: opts.mirror.clone(),
         bridge: opts.bridge.clone(),
         verify: opts.verify,
+        metadata: opts.metadata,
+        lyrics: opts.lyrics,
         cancel: None,
     };
     let mut reporter = CliReporter::new();
@@ -676,6 +752,29 @@ impl CliReporter {
             }
             FlowEvent::Verified { actual, expected } => {
                 println!("  {} {:.1}s / 期望 {}s", ui::done("校验"), actual, expected);
+            }
+            FlowEvent::MetadataWritten { cover, lyrics } => {
+                let mut extras = Vec::new();
+                if cover {
+                    extras.push("封面");
+                }
+                if lyrics {
+                    extras.push("内嵌歌词");
+                }
+                let suffix = if extras.is_empty() {
+                    String::new()
+                } else {
+                    format!("（含{}）", extras.join("、"))
+                };
+                println!("  {} 已写入标签{suffix}", ui::done("元数据"));
+            }
+            FlowEvent::LyricsSaved { path, lines } => {
+                println!(
+                    "  {} {}（{} 行）",
+                    ui::done("歌词"),
+                    path.display(),
+                    lines
+                );
             }
         }
     }
@@ -841,8 +940,15 @@ fn print_json(songs: &[Song], client: Option<&QqClient>) -> Result<()> {
                 "songmid": s.mid,
                 "media_mid": s.media_mid,
                 "name": s.name,
+                "subtitle": s.subtitle,
                 "artists": s.artists,
                 "album": s.album,
+                "album_mid": s.album_mid,
+                "cover_url": s.cover_url(),
+                "release_date": s.release_date,
+                "year": s.year(),
+                "track_number": s.track_number,
+                "disc_number": s.disc_number,
                 "duration": s.duration,
                 "size_128": s.size_128,
                 "size_320": s.size_320,

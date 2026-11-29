@@ -15,6 +15,7 @@ crossterm = "0.28"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 indicatif = "0.17"
 libc = "0.2"
+lofty = "0.25"
 qrcode = "0.14.1"
 ratatui = "0.29"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "gzip"] }

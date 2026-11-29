@@ -14,6 +14,8 @@ use std::sync::Arc;
 use crate::api::{QqClient, Quality, Song, StreamLookup, StreamUrl};
 use crate::bridge;
 use crate::download::{self, DownloadResult};
+use crate::lyric;
+use crate::metadata;
 use crate::mirror;
 use crate::probe;
 use crate::util;
@@ -46,6 +48,10 @@ pub enum FlowEvent {
     Saved { path: PathBuf, bytes: u64 },
     /// 整曲时长校验通过。
     Verified { actual: f64, expected: u64 },
+    /// 歌曲元数据（标签 / 封面 / 内嵌歌词）已写入音频文件。
+    MetadataWritten { cover: bool, lyrics: bool },
+    /// 逐行歌词 `.lrc` 文件已保存。
+    LyricsSaved { path: PathBuf, lines: usize },
 }
 
 /// 一次下载请求。TUI / WebUI 的每个任务各持一份。
@@ -60,6 +66,10 @@ pub struct Request {
     pub mirror: String,
     pub bridge: Option<String>,
     pub verify: bool,
+    /// 下载后写入歌曲元数据与专辑封面。
+    pub metadata: bool,
+    /// 一并下载逐行歌词（.lrc）。
+    pub lyrics: bool,
     /// 由调用方持有的取消标志；下载循环每 64KB 检查一次。
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -77,6 +87,8 @@ pub enum Outcome {
         source: String,
         preview: bool,
         verified: Option<f64>,
+        metadata_written: bool,
+        lyric_path: Option<PathBuf>,
     },
 }
 
@@ -221,6 +233,72 @@ pub fn execute(
         });
     }
 
+    let mut lyric_path = None;
+    let mut embedded_lrc: Option<String> = None;
+    if req.lyrics {
+        check_cancel(req)?;
+        let target_lrc = lyric::lyric_path_for(&path);
+        let existing_lrc = if !downloaded_now {
+            std::fs::read_to_string(&target_lrc)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        };
+        if let Some(content) = existing_lrc {
+            let parsed = lyric::parse_lrc_file(&content);
+            embedded_lrc = Some(content);
+            lyric_path = Some(target_lrc.clone());
+            on_event(FlowEvent::LyricsSaved {
+                path: target_lrc,
+                lines: parsed.lines.len(),
+            });
+        } else {
+            match lyric::fetch(client, &song.mid) {
+                Ok(Some(data)) => {
+                    let line_count = data.lines.len();
+                    match lyric::save_lrc(&path, &data) {
+                        Ok(saved) => {
+                            embedded_lrc = Some(data.lrc);
+                            lyric_path = Some(saved.clone());
+                            on_event(FlowEvent::LyricsSaved {
+                                path: saved,
+                                lines: line_count,
+                            });
+                        }
+                        Err(e) => warn(on_event, format!("保存歌词失败: {e:#}")),
+                    }
+                }
+                Ok(None) => dim(on_event, "该曲目暂无歌词".to_string()),
+                Err(e) => warn(on_event, format!("获取歌词失败: {e:#}")),
+            }
+        }
+    }
+
+    let mut metadata_written = false;
+    if req.metadata {
+        check_cancel(req)?;
+        let need_write = downloaded_now || !metadata::has_basic_tags(&path);
+        if need_write {
+            let cover = metadata::fetch_cover(client, song);
+            match metadata::embed(&path, song, cover.as_deref(), embedded_lrc.as_deref()) {
+                Ok(report) => {
+                    metadata_written = true;
+                    if let Ok(m) = std::fs::metadata(&path) {
+                        last_downloaded = m.len();
+                    }
+                    on_event(FlowEvent::MetadataWritten {
+                        cover: report.cover_embedded,
+                        lyrics: report.lyrics_embedded,
+                    });
+                }
+                Err(e) => warn(on_event, format!("写入元数据失败: {e:#}")),
+            }
+        } else {
+            dim(on_event, "已有音频已含元数据，跳过写入".to_string());
+        }
+    }
+
     Ok(Outcome::Downloaded {
         path,
         bytes: last_downloaded,
@@ -228,6 +306,8 @@ pub fn execute(
         source,
         preview: stream.preview,
         verified,
+        metadata_written,
+        lyric_path,
     })
 }
 
@@ -484,6 +564,7 @@ mod tests {
             size_320: 2,
             size_flac: 3,
             preview_size: 4,
+            ..Default::default()
         }
     }
 
@@ -531,6 +612,8 @@ mod tests {
             mirror: "off".to_string(),
             bridge: None,
             verify: false,
+            metadata: false,
+            lyrics: false,
             cancel: Some(flag),
         };
         let err = check_cancel(&req).expect_err("should be cancelled");

@@ -622,13 +622,8 @@ mod tests {
             media_mid: "mm".into(),
             name: name.into(),
             artists: vec![artist.into()],
-            album: String::new(),
-            album_mid: String::new(),
             duration,
-            size_128: 0,
-            size_320: 0,
-            size_flac: 0,
-            preview_size: 0,
+            ..Default::default()
         }
     }
 

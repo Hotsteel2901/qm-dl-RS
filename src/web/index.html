@@ -363,7 +363,7 @@ input[type="checkbox"]:checked::after {
 .results { max-height: 64vh; overflow: auto; }
 .song-row {
   display: grid;
-  grid-template-columns: 28px 44px minmax(160px, 2fr) minmax(90px, 1fr) 52px 62px 118px 82px;
+  grid-template-columns: 28px 44px minmax(160px, 2fr) minmax(90px, 1fr) 52px 62px 118px 114px;
   align-items: center;
   gap: 12px;
   padding: 10px 16px;
@@ -565,6 +565,32 @@ body.player-open .batch-bar { bottom: 96px; }
   flex: 1; accent-color: var(--accent); cursor: pointer; height: 5px;
 }
 .player-vol { display: flex; align-items: center; gap: 6px; width: 96px; }
+.player-lyric {
+  grid-column: 1 / -1;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+  font-size: 12.5px;
+  color: var(--accent-bright);
+  display: flex; align-items: baseline; gap: 10px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.player-lyric .pl-trans { color: var(--muted); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; }
+.lyric-list {
+  margin-top: 12px; max-height: 54vh; overflow: auto;
+  padding: 10px 12px; border-radius: 12px;
+  background: var(--bg); border: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.lyric-line { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 10px; font-size: 13px; line-height: 1.45; }
+.lyric-time { font-family: var(--mono); font-size: 11.5px; color: var(--muted-2); padding-top: 2px; }
+.lyric-text { color: var(--text); word-break: break-word; }
+.lyric-trans { color: var(--muted); font-size: 12px; margin-top: 1px; }
+.lib-tags { display: inline-flex; gap: 4px; margin-left: 6px; vertical-align: middle; }
+.mini-tag {
+  font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 5px;
+  background: var(--info-soft); color: var(--info);
+}
+.mini-tag.ok { background: var(--accent-soft); color: var(--accent-bright); }
 
 /* ---------- Modal ---------- */
 .modal-backdrop {
@@ -645,7 +671,7 @@ body.player-open .batch-bar { bottom: 96px; }
 
 /* ---------- Responsive ---------- */
 @media (max-width: 1220px) {
-  .song-row { grid-template-columns: 28px 42px minmax(150px, 2fr) 52px 62px 82px; }
+  .song-row { grid-template-columns: 28px 42px minmax(150px, 2fr) 52px 62px 112px; }
   .song-album, .song-mid { display: none; }
 }
 @media (max-width: 960px) {
@@ -659,7 +685,7 @@ body.player-open .batch-bar { bottom: 96px; }
   #app { width: calc(100% - 20px); padding-top: 12px; }
   .search-row { flex-direction: column; }
   .login-body { grid-template-columns: 1fr; }
-  .song-row { grid-template-columns: 26px 40px minmax(0, 1fr) 54px 72px; gap: 8px; padding: 10px 12px; }
+  .song-row { grid-template-columns: 26px 40px minmax(0, 1fr) 54px 106px; gap: 8px; padding: 10px 12px; }
   .song-duration { display: none; }
 }
 </style>
@@ -749,6 +775,8 @@ body.player-open .batch-bar { bottom: 96px; }
         <label><input id="preview-check" type="checkbox"> 仅试听 60s</label>
         <label><input id="fallback-check" type="checkbox"> 失败回落试听</label>
         <label><input id="verify-check" type="checkbox"> 时长校验</label>
+        <label><input id="metadata-check" type="checkbox"> 写入元数据</label>
+        <label><input id="lyrics-check" type="checkbox"> 逐行歌词 (.lrc)</label>
       </div>
     </section>
 
@@ -869,6 +897,10 @@ body.player-open .batch-bar { bottom: 96px; }
     <input id="player-vol" class="range-slider" type="range" min="0" max="1" value="0.9" step="0.02" aria-label="音量">
   </div>
   <button id="player-close" class="icon-btn" type="button" title="关闭播放器" aria-label="关闭播放器">×</button>
+  <div id="player-lyric" class="player-lyric" hidden>
+    <span id="player-lyric-main"></span>
+    <span id="player-lyric-trans" class="pl-trans"></span>
+  </div>
   <audio id="audio" preload="metadata" hidden></audio>
 </div>
 
@@ -959,6 +991,12 @@ body.player-open .batch-bar { bottom: 96px; }
         <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer">
           <input id="cfg-verify" type="checkbox"> 默认开启整曲时长校验
         </label>
+        <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer">
+          <input id="cfg-metadata" type="checkbox"> 默认写入歌曲元数据（标签 + 专辑封面）
+        </label>
+        <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer">
+          <input id="cfg-lyrics" type="checkbox"> 默认一并下载逐行歌词（.lrc）
+        </label>
         <div class="modal-footer">
           <button id="cfg-save-btn" class="btn primary" type="button">保存配置</button>
         </div>
@@ -984,6 +1022,22 @@ body.player-open .batch-bar { bottom: 96px; }
   </div>
 </div>
 
+<!-- Lyrics Modal -->
+<div id="lyric-modal" class="modal-backdrop" role="dialog" aria-modal="true" hidden>
+  <div class="modal" style="width:min(620px,100%)">
+    <div class="modal-head">
+      <h2 id="lyric-title">逐行歌词</h2>
+      <button class="icon-btn" type="button" data-close-modal="lyric-modal" aria-label="关闭">×</button>
+    </div>
+    <p id="lyric-meta" class="lead">正在加载歌词…</p>
+    <div id="lyric-body" class="lyric-list"></div>
+    <div class="modal-footer">
+      <button id="lyric-copy" class="btn" type="button" hidden>复制 LRC</button>
+      <button id="lyric-download" class="btn primary" type="button" hidden>下载 .lrc</button>
+    </div>
+  </div>
+</div>
+
 <!-- Help Modal -->
 <div id="help-modal" class="modal-backdrop" role="dialog" aria-modal="true" hidden>
   <div class="modal" style="width:min(640px,100%)">
@@ -999,9 +1053,11 @@ body.player-open .batch-bar { bottom: 96px; }
       <span class="k">Space</span><span>暂停 / 继续当前播放器</span>
       <span class="k">? / Esc</span><span>打开帮助 / 关闭弹窗</span>
       <span class="section">新增能力</span>
+      <span>元数据写入</span><span>下载音频后自动内嵌标题、歌手、专辑、发行年份、音轨号与专辑封面</span>
+      <span>逐行歌词</span><span>自动保存同目录 .lrc（支持双语翻译），支持在线预览、导出与播放同步滚动</span>
       <span>直链解析</span><span>点歌曲右侧链路图标可不落盘直接解析直链、复制地址或在线试听</span>
-      <span>本地曲库</span><span>自动扫描下载目录内全部音频，支持筛选、连播、导出与删除</span>
-      <span>服务端配置</span><span>可在右上角设置内热更新下载目录、票据桥、Cookie 与默认音质</span>
+      <span>本地曲库</span><span>自动扫描下载目录内全部音频与歌词，支持筛选、连播、导出与删除</span>
+      <span>服务端配置</span><span>可在右上角设置内热更新下载目录、票据桥、Cookie 与默认选项</span>
     </div>
   </div>
 </div>
@@ -1040,6 +1096,8 @@ body.player-open .batch-bar { bottom: 96px; }
     fallback: store.get("qmdl.fallback", "1") !== "0",
     mirror: store.get("qmdl.mirror", "auto"),
     verify: store.get("qmdl.verify", "1") !== "0",
+    metadata: store.get("qmdl.metadata", "1") !== "0",
+    lyrics: store.get("qmdl.lyrics", "1") !== "0",
     theme: store.get("qmdl.theme", "auto"),
     history: (() => { try { return JSON.parse(store.get("qmdl.history", "[]")) || []; } catch { return []; } })(),
     searching: false,
@@ -1049,6 +1107,9 @@ body.player-open .batch-bar { bottom: 96px; }
     loginTimer: null,
     loginQrUrl: "",
     resolved: null,
+    lyricModal: null,
+    playerLyrics: [],
+    playerLyricIdx: -1,
   };
 
   function el(tag, cls, text) {
@@ -1123,6 +1184,8 @@ body.player-open .batch-bar { bottom: 96px; }
     $("#preview-check").checked = state.preview;
     $("#fallback-check").checked = state.fallback;
     $("#verify-check").checked = state.verify;
+    $("#metadata-check").checked = state.metadata;
+    $("#lyrics-check").checked = state.lyrics;
   }
 
   function savePrefs() {
@@ -1132,6 +1195,8 @@ body.player-open .batch-bar { bottom: 96px; }
     store.set("qmdl.preview", state.preview ? "1" : "0");
     store.set("qmdl.fallback", state.fallback ? "1" : "0");
     store.set("qmdl.verify", state.verify ? "1" : "0");
+    store.set("qmdl.metadata", state.metadata ? "1" : "0");
+    store.set("qmdl.lyrics", state.lyrics ? "1" : "0");
   }
 
   function renderHistory() {
@@ -1185,6 +1250,14 @@ body.player-open .batch-bar { bottom: 96px; }
       $("#version-text").textContent = "v" + (data.version || "?");
       $("#outdir-text").textContent = data.out_dir || "-";
       $("#nav-lib-count").textContent = String((data.stats && data.stats.library) || 0);
+      if (store.get("qmdl.metadata", null) === null && typeof data.metadata === "boolean") {
+        state.metadata = data.metadata;
+        applyPrefs();
+      }
+      if (store.get("qmdl.lyrics", null) === null && typeof data.lyrics === "boolean") {
+        state.lyrics = data.lyrics;
+        applyPrefs();
+      }
     } catch {
       $("#offline-banner").hidden = false;
     }
@@ -1198,6 +1271,8 @@ body.player-open .batch-bar { bottom: 96px; }
       $("#cfg-quality").value = cfg.default_quality || "320";
       $("#cfg-mirror").value = cfg.mirror || "auto";
       $("#cfg-verify").checked = !!cfg.verify;
+      $("#cfg-metadata").checked = cfg.metadata !== false;
+      $("#cfg-lyrics").checked = cfg.lyrics !== false;
     } catch (e) {
       toast("读取配置失败: " + e.message, "err");
     }
@@ -1293,6 +1368,12 @@ body.player-open .batch-bar { bottom: 96px; }
       });
 
       const acts = el("div", "row-actions");
+      const lrcBtn = el("button", "row-btn info");
+      lrcBtn.type = "button";
+      lrcBtn.title = "查看 / 下载逐行歌词";
+      lrcBtn.innerHTML = `<svg class="ic" viewBox="0 0 24 24"><path d="M4 6h16"/><path d="M4 12h12"/><path d="M4 18h8"/><circle cx="19" cy="17" r="2"/><path d="M21 17V10"/></svg>`;
+      lrcBtn.addEventListener("click", (e) => { e.stopPropagation(); openLyricModal({ title: `${song.name} · ${song.artist || ""}`, url: `/api/lyric/${encodeURIComponent(song.songmid)}`, downloadUrl: `/api/lyric/${encodeURIComponent(song.songmid)}?download=1&name=${encodeURIComponent((song.artist ? song.artist + " - " : "") + song.name)}`, fileName: `${song.artist ? song.artist + " - " : ""}${song.name}.lrc` }); });
+
       const resolveBtn = el("button", "row-btn info");
       resolveBtn.type = "button";
       resolveBtn.title = "解析直链 / 在线试听";
@@ -1305,7 +1386,7 @@ body.player-open .batch-bar { bottom: 96px; }
       dlBtn.innerHTML = `<svg class="ic" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`;
       dlBtn.addEventListener("click", (e) => { e.stopPropagation(); enqueue([song]); });
 
-      acts.append(resolveBtn, dlBtn);
+      acts.append(lrcBtn, resolveBtn, dlBtn);
       row.append(cb, cover, main, album, dur, q, mid, acts);
       row.addEventListener("click", (e) => {
         if (e.target.closest("button, input, code")) return;
@@ -1362,6 +1443,8 @@ body.player-open .batch-bar { bottom: 96px; }
         no_preview: !state.fallback,
         mirror: state.mirror,
         verify: state.verify,
+        metadata: state.metadata,
+        lyrics: state.lyrics,
       };
       const data = await api("/api/jobs", { method: "POST", body: JSON.stringify(payload) });
       toast(`已加入队列：${data.ids.length} 首`, "ok");
@@ -1416,6 +1499,44 @@ body.player-open .batch-bar { bottom: 96px; }
     }
   }
 
+  // ---------- Lyrics Modal ----------
+  async function openLyricModal(opts) {
+    state.lyricModal = null;
+    $("#lyric-title").textContent = opts.title || "逐行歌词";
+    $("#lyric-meta").textContent = "正在加载逐行歌词…";
+    $("#lyric-body").replaceChildren();
+    $("#lyric-copy").hidden = true;
+    $("#lyric-download").hidden = true;
+    openModal("lyric-modal");
+
+    try {
+      const data = await api(opts.url, { timeout: 25000 });
+      if (!data.has_lyric || !data.lrc) {
+        $("#lyric-meta").textContent = "该曲目暂无可用歌词";
+        $("#lyric-body").appendChild(el("div", "muted", "可能是纯音乐或曲库暂未收录歌词。"));
+        return;
+      }
+      state.lyricModal = { ...opts, lrc: data.lrc };
+      $("#lyric-meta").textContent = `共 ${data.line_count || (data.lines || []).length} 行${data.has_trans ? " · 含中文翻译" : ""}`;
+      const frag = document.createDocumentFragment();
+      (data.lines || []).forEach((ln) => {
+        const row = el("div", "lyric-line");
+        row.appendChild(el("span", "lyric-time", ln.time || ""));
+        const col = el("div", "");
+        col.appendChild(el("div", "lyric-text", ln.text || "♪"));
+        if (ln.trans) col.appendChild(el("div", "lyric-trans", ln.trans));
+        row.appendChild(col);
+        frag.appendChild(row);
+      });
+      $("#lyric-body").appendChild(frag);
+      $("#lyric-copy").hidden = false;
+      $("#lyric-download").hidden = false;
+    } catch (e) {
+      $("#lyric-meta").textContent = "加载歌词失败";
+      $("#lyric-body").appendChild(el("div", "banner", e.message));
+    }
+  }
+
   // ---------- Jobs ----------
   const STATUS_TEXT = {
     queued: "等待中", resolving: "解析中", downloading: "下载中",
@@ -1454,6 +1575,7 @@ body.player-open .batch-bar { bottom: 96px; }
       ["cancel", "取消", "danger"],
       ["play", "播放", "primary"],
       ["save", "保存到本机", ""],
+      ["lyric", "歌词", ""],
       ["folder", "打开目录", ""],
       ["retry", "重试", ""],
       ["remove", "移除", "ghost"],
@@ -1479,8 +1601,9 @@ body.player-open .batch-bar { bottom: 96px; }
       if (!cur) return;
       const a = btn.dataset.action;
       if (a === "cancel") cancelJob(cur);
-      else if (a === "play") playTrack({ title: cur.name, sub: `${cur.artist} · ${cur.quality_label}`, src: `/api/jobs/${cur.id}/file`, cover: cur.cover_url });
+      else if (a === "play") playTrack({ title: cur.name, sub: `${cur.artist} · ${cur.quality_label}`, src: `/api/jobs/${cur.id}/file`, cover: cur.cover_url, lyricUrl: cur.lyric_url ? `${cur.lyric_url}?format=json` : "" });
       else if (a === "save") { const link = document.createElement("a"); link.href = `/api/jobs/${cur.id}/file?download=1`; link.download = cur.file_name || ""; link.click(); }
+      else if (a === "lyric" && cur.lyric_url) openLyricModal({ title: `${cur.name} · ${cur.artist || ""}`, url: `${cur.lyric_url}?format=json`, downloadUrl: `${cur.lyric_url}?download=1`, fileName: cur.lyric_file_name || `${cur.name}.lrc` });
       else if (a === "folder") openJobDir(cur);
       else if (a === "retry") retryJob(cur);
       else if (a === "remove") removeJob(cur);
@@ -1516,12 +1639,15 @@ body.player-open .batch-bar { bottom: 96px; }
     else if (job.downloaded > 0) parts.push(fmtBytes(job.downloaded));
     if (job.speed > 0 && active) parts.push(fmtBytes(job.speed) + "/s");
     if (job.verified) parts.push(job.verified.toFixed(1) + "s ✓");
+    if (job.metadata_written) parts.push("标签 ✓");
+    if (job.lyric_path) parts.push("LRC ✓");
     r.numbers.textContent = parts.join(" · ");
 
     const show = (act, vis) => { const b = $(`button[data-action="${act}"]`, card); if (b) b.hidden = !vis; };
     show("cancel", ["queued", "resolving", "downloading"].includes(job.status));
     show("play", job.status === "done" && !!job.path);
     show("save", job.status === "done" && !!job.path);
+    show("lyric", job.status === "done" && !!job.lyric_url);
     show("folder", !!job.path);
     show("retry", job.status === "failed" || job.status === "cancelled");
     show("remove", !active);
@@ -1630,19 +1756,35 @@ body.player-open .batch-bar { bottom: 96px; }
       const card = el("div", "lib-card");
       const badge = el("div", "lib-badge" + (f.ext === "flac" ? " flac" : ""), f.ext || "audio");
       const info = el("div", "lib-info");
-      info.append(
-        el("div", "lib-title", f.title + (f.is_preview ? " [试听]" : "")),
-        el("div", "lib-sub", `${f.artist || "未知歌手"} · ${fmtBytes(f.size)}`)
-      );
+      const titleEl = el("div", "lib-title", f.title + (f.is_preview ? " [试听]" : ""));
+      if (f.has_tags || f.has_lyric) {
+        const tags = el("span", "lib-tags");
+        if (f.has_tags) tags.appendChild(el("span", "mini-tag ok", f.has_cover ? "标签+封面" : "标签"));
+        if (f.has_lyric) tags.appendChild(el("span", "mini-tag", "LRC"));
+        titleEl.appendChild(tags);
+      }
+      const subParts = [f.artist || "未知歌手"];
+      if (f.album) subParts.push(f.album);
+      if (f.year) subParts.push(String(f.year));
+      subParts.push(fmtBytes(f.size));
+      info.append(titleEl, el("div", "lib-sub", subParts.join(" · ")));
       const acts = el("div", "row-actions");
       const playB = el("button", "row-btn");
       playB.type = "button";
       playB.title = "播放";
       playB.innerHTML = `<svg class="ic" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4"/></svg>`;
       playB.addEventListener("click", () => {
-        state.playlist = files.map((x) => ({ title: x.title, sub: `${x.artist || "本地曲库"} · ${x.ext.toUpperCase()}`, src: x.url, cover: "" }));
+        state.playlist = files.map((x) => ({ title: x.title, sub: `${x.artist || "本地曲库"} · ${x.ext.toUpperCase()}`, src: x.url, cover: "", lyricUrl: x.lyric_url ? `${x.lyric_url}&format=json` : "" }));
         playAt(idx);
       });
+      if (f.has_lyric && f.lyric_url) {
+        const lrcB = el("button", "row-btn info");
+        lrcB.type = "button";
+        lrcB.title = "查看 / 下载逐行歌词";
+        lrcB.innerHTML = `<svg class="ic" viewBox="0 0 24 24"><path d="M4 6h16"/><path d="M4 12h12"/><path d="M4 18h8"/><circle cx="19" cy="17" r="2"/><path d="M21 17V10"/></svg>`;
+        lrcB.addEventListener("click", () => openLyricModal({ title: `${f.title} · ${f.artist || ""}`, url: `${f.lyric_url}&format=json`, downloadUrl: f.lyric_download_url, fileName: f.lyric_name || `${f.title}.lrc` }));
+        acts.appendChild(lrcB);
+      }
       const dlB = el("button", "row-btn info");
       dlB.type = "button";
       dlB.title = "下载文件";
@@ -1676,6 +1818,36 @@ body.player-open .batch-bar { bottom: 96px; }
     state.playlist = [track];
     playAt(0);
   }
+  async function loadPlayerLyrics(url) {
+    state.playerLyrics = [];
+    state.playerLyricIdx = -1;
+    $("#player-lyric").hidden = true;
+    if (!url) return;
+    try {
+      const data = await api(url, { timeout: 15000 });
+      if (data.has_lyric && Array.isArray(data.lines) && data.lines.length) {
+        state.playerLyrics = data.lines;
+        syncPlayerLyric(audio.currentTime || 0);
+      }
+    } catch {}
+  }
+  function syncPlayerLyric(sec) {
+    const lines = state.playerLyrics;
+    if (!lines.length) return;
+    const ms = Math.floor(sec * 1000) + 150;
+    let idx = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].time_ms <= ms) idx = i;
+      else break;
+    }
+    if (idx < 0) idx = 0;
+    if (idx === state.playerLyricIdx) return;
+    state.playerLyricIdx = idx;
+    const cur = lines[idx];
+    $("#player-lyric-main").textContent = cur.text || "♪";
+    $("#player-lyric-trans").textContent = cur.trans || "";
+    $("#player-lyric").hidden = false;
+  }
   function playAt(index) {
     if (!state.playlist.length) return;
     state.playIndex = (index + state.playlist.length) % state.playlist.length;
@@ -1691,6 +1863,7 @@ body.player-open .batch-bar { bottom: 96px; }
     audio.volume = Number($("#player-vol").value) || 0.9;
     audio.play().catch(() => {});
     syncPlayIcon();
+    loadPlayerLyrics(t.lyricUrl || "");
   }
   function syncPlayIcon() {
     $("#play-ic").innerHTML = audio.paused
@@ -1704,6 +1877,7 @@ body.player-open .batch-bar { bottom: 96px; }
     $("#player-cur").textContent = fmtTime(audio.currentTime);
     $("#player-dur").textContent = fmtTime(dur);
     if (dur > 0) $("#player-range").value = String((audio.currentTime / dur) * 100);
+    syncPlayerLyric(audio.currentTime);
   });
   audio.addEventListener("ended", () => {
     if (state.playlist.length > 1) playAt(state.playIndex + 1);
@@ -1832,8 +2006,15 @@ body.player-open .batch-bar { bottom: 96px; }
             default_quality: $("#cfg-quality").value,
             mirror: $("#cfg-mirror").value,
             verify: $("#cfg-verify").checked,
+            metadata: $("#cfg-metadata").checked,
+            lyrics: $("#cfg-lyrics").checked,
           }),
         });
+        state.verify = $("#cfg-verify").checked;
+        state.metadata = $("#cfg-metadata").checked;
+        state.lyrics = $("#cfg-lyrics").checked;
+        applyPrefs();
+        savePrefs();
         toast("服务端配置已更新", "ok");
         refreshHealth();
         if (state.view === "library") fetchLibrary();
@@ -1851,6 +2032,8 @@ body.player-open .batch-bar { bottom: 96px; }
     $("#preview-check").addEventListener("change", (e) => { state.preview = e.target.checked; savePrefs(); });
     $("#fallback-check").addEventListener("change", (e) => { state.fallback = e.target.checked; savePrefs(); });
     $("#verify-check").addEventListener("change", (e) => { state.verify = e.target.checked; savePrefs(); });
+    $("#metadata-check").addEventListener("change", (e) => { state.metadata = e.target.checked; savePrefs(); });
+    $("#lyrics-check").addEventListener("change", (e) => { state.lyrics = e.target.checked; savePrefs(); });
 
     const toggleAll = () => {
       if (state.selected.size === state.songs.length) state.selected.clear();
@@ -1877,7 +2060,7 @@ body.player-open .batch-bar { bottom: 96px; }
     $("#resolve-play").addEventListener("click", () => {
       if (!state.resolved) return;
       const { song, data } = state.resolved;
-      playTrack({ title: song.name, sub: `${song.artist} · ${data.quality_label} · 在线直链`, src: data.url, cover: song.cover_url });
+      playTrack({ title: song.name, sub: `${song.artist} · ${data.quality_label} · 在线直链`, src: data.url, cover: song.cover_url, lyricUrl: `/api/lyric/${encodeURIComponent(song.songmid)}` });
       closeModal("resolve-modal");
     });
     $("#resolve-copy").addEventListener("click", () => {
@@ -1890,11 +2073,23 @@ body.player-open .batch-bar { bottom: 96px; }
       closeModal("resolve-modal");
     });
 
+    $("#lyric-copy").addEventListener("click", () => {
+      if (!state.lyricModal) return;
+      navigator.clipboard?.writeText(state.lyricModal.lrc).then(() => toast("LRC 歌词已复制", "ok"));
+    });
+    $("#lyric-download").addEventListener("click", () => {
+      if (!state.lyricModal) return;
+      const a = document.createElement("a");
+      a.href = state.lyricModal.downloadUrl;
+      a.download = state.lyricModal.fileName || "lyrics.lrc";
+      a.click();
+    });
+
     $("#lib-filter").addEventListener("input", renderLibrary);
     $("#lib-refresh").addEventListener("click", fetchLibrary);
     $("#lib-play-all").addEventListener("click", () => {
       if (!state.library.length) return;
-      state.playlist = state.library.map((x) => ({ title: x.title, sub: `${x.artist || "本地曲库"} · ${x.ext.toUpperCase()}`, src: x.url, cover: "" }));
+      state.playlist = state.library.map((x) => ({ title: x.title, sub: `${x.artist || "本地曲库"} · ${x.ext.toUpperCase()}`, src: x.url, cover: "", lyricUrl: x.lyric_url ? `${x.lyric_url}&format=json` : "" }));
       playAt(0);
     });
 
@@ -1905,6 +2100,8 @@ body.player-open .batch-bar { bottom: 96px; }
     $("#player-vol").addEventListener("input", (e) => { audio.volume = Number(e.target.value); });
     $("#player-close").addEventListener("click", () => {
       audio.pause(); audio.removeAttribute("src"); audio.load();
+      state.playerLyrics = []; state.playerLyricIdx = -1;
+      $("#player-lyric").hidden = true;
       $("#player").hidden = true; document.body.classList.remove("player-open");
     });
 

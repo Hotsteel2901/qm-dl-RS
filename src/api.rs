@@ -90,14 +90,18 @@ impl Quality {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Song {
     pub mid: String,
     pub media_mid: String,
     pub name: String,
+    pub subtitle: String,
     pub artists: Vec<String>,
     pub album: String,
     pub album_mid: String,
+    pub release_date: String,
+    pub track_number: u32,
+    pub disc_number: u32,
     pub duration: u64,
     pub size_128: u64,
     pub size_320: u64,
@@ -110,15 +114,29 @@ impl Song {
         self.artists.join("/")
     }
 
-    pub fn cover_url(&self) -> Option<String> {
+    pub fn cover_url_sized(&self, size: u32) -> Option<String> {
         if self.album_mid.is_empty() {
             None
         } else {
             Some(format!(
-                "https://y.gtimg.cn/music/photo_new/T002R300x300M000{}.jpg",
+                "https://y.gtimg.cn/music/photo_new/T002R{size}x{size}M000{}.jpg",
                 self.album_mid
             ))
         }
+    }
+
+    pub fn cover_url(&self) -> Option<String> {
+        self.cover_url_sized(300)
+    }
+
+    /// 从发行日期（如 `2003-07-31`）提取 4 位年份。
+    pub fn year(&self) -> Option<u32> {
+        let prefix = self.release_date.trim().get(..4)?;
+        if !prefix.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let y: u32 = prefix.parse().ok()?;
+        (1900..=2100).contains(&y).then_some(y)
     }
 
     pub fn size_for(&self, q: Quality) -> u64 {
@@ -451,6 +469,27 @@ fn parse_song(v: &Value) -> Option<Song> {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    let subtitle = get_str(v, &["subtitle"]).unwrap_or_default();
+    let release_date = get_str(v, &["time_public"])
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            v.pointer("/album/time_public")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let track_number = v
+        .get("index_album")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    let disc_number = v
+        .get("index_cd")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .and_then(|n| u32::try_from(n + 1).ok())
+        .unwrap_or(0);
     let duration = v.get("interval").and_then(Value::as_u64).unwrap_or(0);
     let size_128 = v.get("size128").and_then(Value::as_u64).unwrap_or(0);
     let size_320 = v.get("size320").and_then(Value::as_u64).unwrap_or(0);
@@ -468,9 +507,13 @@ fn parse_song(v: &Value) -> Option<Song> {
         mid,
         media_mid,
         name,
+        subtitle,
         artists,
         album,
         album_mid,
+        release_date,
+        track_number,
+        disc_number,
         duration,
         size_128,
         size_320,
@@ -519,6 +562,32 @@ mod tests {
         assert_eq!(song.duration_str(), "02:10");
         assert_eq!(song.quality_flags(), "320k/128k/FLAC");
         assert_eq!(song.preview_size, 481070);
+        assert_eq!(song.year(), None);
+    }
+
+    #[test]
+    fn parses_detail_metadata_fields() {
+        let v = json!({
+            "mid": "0039MnYb0qxYhV",
+            "name": "晴天",
+            "subtitle": "电影插曲",
+            "time_public": "2003-07-31",
+            "index_album": 3,
+            "index_cd": 1,
+            "singer": [{"name": "周杰伦"}],
+            "album": {"mid": "000MkMni19ClKG", "name": "叶惠美", "time_public": "2003-07-31"},
+            "interval": 269
+        });
+        let song = parse_song(&v).expect("detail song");
+        assert_eq!(song.subtitle, "电影插曲");
+        assert_eq!(song.release_date, "2003-07-31");
+        assert_eq!(song.year(), Some(2003));
+        assert_eq!(song.track_number, 3);
+        assert_eq!(song.disc_number, 2);
+        assert_eq!(
+            song.cover_url_sized(500).as_deref(),
+            Some("https://y.gtimg.cn/music/photo_new/T002R500x500M000000MkMni19ClKG.jpg")
+        );
     }
 
     #[test]

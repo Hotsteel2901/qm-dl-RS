@@ -14,6 +14,8 @@
 - **版本防串**：原曲带「伴奏 / Live / 翻唱 / DJ / KTV」等标记的候选一律淘汰
 - **票据桥**：会员账号只负责签发 bearer 直链（2 小时有效），其它机器零账号消费
 - **扫码登录**：QQ / 微信 / QQ音乐 App 三种二维码登录，Cookie 自动落盘，不用手动复制
+- **元数据与封面写入**：下载后自动将标题、歌手、专辑、发行日期、音轨号、专辑封面与内嵌歌词写入 MP3 / FLAC / M4A 标签（`--no-metadata` 可关闭）
+- **逐行歌词（.lrc）**：自动拉取并保存同目录逐行歌词，支持中英/中日双语合并（`--no-lyrics` 可关闭，也可 `lyric` 子命令单独获取）
 - **三种界面**：同一套取流引擎，CLI 适合脚本，TUI 适合终端，WebUI 适合浏览器；WebUI 是单文件内嵌前端，零构建、零 CDN、离线可用
 - **断点续传更安全**：.part 记录音源/音质标记，换源不会错拼；同名文件更大时保留、更小时才升级覆盖（避免 128k 降级版毁掉已有 320k）
 - **搜索双通道**：`search_for_qq_cp` 主用，旧 `client_search_cp` 自动兜底
@@ -53,6 +55,14 @@
     # 下载后直接播放（需要 ffplay 或 mpv）
     qqmusic-dl download 0048Ts0Q0oi3Ti --play
 
+    # 跳过写入元数据或跳过下载逐行歌词
+    qqmusic-dl download 0048Ts0Q0oi3Ti --no-metadata --no-lyrics
+
+    # 单独获取逐行歌词（打印 LRC / 保存 .lrc / 输出结构化 JSON）
+    qqmusic-dl lyric 0039MnYb0qxYhV
+    qqmusic-dl lyric 0039MnYb0qxYhV -o 晴天.lrc
+    qqmusic-dl lyric 0039MnYb0qxYhV --json
+
     # 试听 60 秒片段
     qqmusic-dl download 0039MnYb0qxYhV --preview -o ~/Music
 
@@ -85,7 +95,8 @@
 | ↑ ↓ j k / g G | 移动 / 跳到顶部或底部 |
 | t | 切换音质 128 → 320 → FLAC |
 | m | 切换匿名镜像 auto / migu / kuwo / netease / off |
-| v | 切换「仅下载官方 60 秒试听」 |
+| v / f / V | 仅试听 60s / 禁止回落试听 / 开关时长校验 |
+| M / y | 开关写入歌曲元数据（标签+封面）/ 下载逐行歌词（.lrc） |
 | L / r | 扫码登录 / 刷新本地 Cookie 登录态 |
 | o | 设置下载目录（支持 `~`） |
 | p / x / c | 队列焦点下：播放已完成 / 取消任务 / 清理结束任务 |
@@ -134,12 +145,18 @@ Cookie 同步到该文件。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | /api/health | 版本、登录态、下载目录、默认音质 |
-| GET | /api/search?q=&limit= | 搜索歌曲 |
-| GET/POST | /api/jobs | 任务列表 / 批量创建任务 |
-| GET | /api/jobs/:id | 单任务状态与日志 |
+| GET | /api/health | 版本、登录态、下载目录、默认音质与元数据/歌词开关 |
+| GET/POST | /api/config | 读取 / 热更新下载目录、音质、镜像、校验、元数据、歌词、票据桥 |
+| GET | /api/search?q=&limit=&page= | 搜索歌曲 |
+| GET | /api/song/:mid | 歌曲详情（含发行日期、音轨号、封面等元数据） |
+| GET | /api/lyric/:mid 或 /api/song/:mid/lyric | 获取逐行歌词 JSON（`?format=lrc` / `?download=1` 返回 `.lrc`） |
+| GET/POST | /api/jobs | 任务列表 / 批量创建任务（支持 `metadata` / `lyrics` 参数） |
+| GET | /api/jobs/:id | 单任务状态、日志、元数据与歌词结果 |
 | POST | /api/jobs/:id/cancel | 取消任务 |
 | GET | /api/jobs/:id/file[?download=1] | 音频流（Range）/ 下载 |
+| GET | /api/jobs/:id/lyric[?download=1\|&format=json] | 读取 / 下载任务生成的 `.lrc` 歌词 |
+| GET | /api/library | 本地曲库列表（含内嵌标签摘要与 `.lrc` 状态） |
+| GET | /api/library/lyric?name=[&download=1\|&format=json] | 读取 / 下载本地曲库 `.lrc` 歌词 |
 | POST | /api/login/start, /api/login/cancel | 启动 / 取消扫码登录 |
 | GET | /api/login/status, /api/login/qr?kind= | 登录状态 / 二维码图片 |
 
@@ -241,7 +258,9 @@ CDN 直连无 vkey 一律 403，试听 vkey 换路径也 403。
 | src/auth.rs | Cookie 解析、uin 归一化、g_tk（hash33） |
 | src/mirror.rs | 匿名镜像：咪咕 / 酷我 / 网易 + 匹配打分 |
 | src/bridge.rs | 票据桥：serve 端签发、client 端消费 |
-| src/flow.rs | CLI/TUI/WebUI 共用的取流回退、下载与整曲校验流程 |
+| src/flow.rs | CLI/TUI/WebUI 共用的取流回退、下载、校验、歌词与元数据流程 |
+| src/lyric.rs | QQ 逐行歌词拉取（musicu 主用 + 旧接口兜底）、双语合并与 .lrc 落盘 |
+| src/metadata.rs | 专辑封面抓取与音频元数据写入（MP3 ID3v2 / FLAC Vorbis / M4A MP4） |
 | src/login.rs | QQ / 微信扫码登录（二维码解码 + 终端渲染） |
 | src/login/mobile.rs | QQ音乐 App 扫码登录（CreateQRCode + MQTT 5 over WSS） |
 | src/tui.rs | 全屏 TUI（ratatui + crossterm） |
