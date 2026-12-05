@@ -32,6 +32,9 @@ pub enum DownloadResult {
 
 /// 下载到 `dest`。支持断点续传（`.part` 文件）、取消与进度回调。
 ///
+/// `referer` 是下载请求的 Referer，由平台决定（QQ 音乐 `https://y.qq.com/`，
+/// 网易云 `https://music.163.com/`）；传空串表示不发送该请求头。
+///
 /// `resume_key` 标识「本次音源 + 音质 + 时长」，记录在 `.part.meta`；
 /// 音源变化时旧的 `.part` 会被丢弃，避免把咪咕 128k 与 QQ 320k 拼在一起。
 ///
@@ -44,6 +47,7 @@ pub enum DownloadResult {
 pub fn download_with(
     client: &Client,
     url: &str,
+    referer: &str,
     dest: &Path,
     quality: Quality,
     expected: u64,
@@ -97,14 +101,7 @@ pub fn download_with(
     // blocking Response 的 Read 会把该 timeout 应用到**每一次读取**上，
     // 所以它是“停顿超时”而不是整个下载的总时限：只要数据持续到达，大文件
     // 可以下载任意久；一旦 CDN 卡住，最多等 20s 就能检查取消标志。
-    let mut req = client
-        .get(url)
-        .header("Referer", "https://y.qq.com/")
-        .header("User-Agent", USER_AGENT)
-        .timeout(Duration::from_secs(20));
-    if existing > 0 {
-        req = req.header("Range", format!("bytes={}-", existing));
-    }
+    let req = download_request(client, url, referer, existing);
 
     let resp = match req.send() {
         Ok(resp) => resp,
@@ -131,6 +128,7 @@ pub fn download_with(
         return download_with(
             client,
             url,
+            referer,
             dest,
             quality,
             expected,
@@ -208,6 +206,26 @@ pub fn download_with(
     Ok(DownloadResult::Downloaded { bytes: got })
 }
 
+/// 构造下载请求：统一 UA + 平台 Referer（空串省略），续传时追加 Range。
+fn download_request(
+    client: &Client,
+    url: &str,
+    referer: &str,
+    existing: u64,
+) -> reqwest::blocking::RequestBuilder {
+    let mut req = client
+        .get(url)
+        .header("User-Agent", USER_AGENT)
+        .timeout(Duration::from_secs(20));
+    if !referer.trim().is_empty() {
+        req = req.header("Referer", referer);
+    }
+    if existing > 0 {
+        req = req.header("Range", format!("bytes={}-", existing));
+    }
+    req
+}
+
 fn part_path(dest: &Path) -> PathBuf {
     PathBuf::from(format!("{}.part", dest.display()))
 }
@@ -266,6 +284,8 @@ fn validate_audio(path: &Path, quality: Quality) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
 
     #[test]
     fn cancelled_is_distinguishable() {
@@ -317,6 +337,195 @@ mod tests {
         fs::write(part_meta_path(&dest), "qq|320|10").expect("meta");
         assert!(!resume_will_restart(&dest, "qq|320|10"));
         assert!(resume_will_restart(&dest, "migu|128|10"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn fake_mp3(len: usize) -> Vec<u8> {
+        let mut v = vec![0u8; len];
+        v[0] = 0xFF;
+        v[1] = 0xFB; // MPEG1, Layer III
+        v[2] = 0x90;
+        v[3] = 0x00;
+        v
+    }
+
+    /// 起一个只应答一次请求的本地 HTTP 服务，返回 (url, 收到的请求头原文)。
+    fn serve_once(
+        status_line: &'static str,
+        body: Vec<u8>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local server");
+        let addr = listener.local_addr().expect("local addr");
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = std::sync::Arc::clone(&captured);
+        std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let done = line == "\r\n" || line == "\n";
+                head.push_str(&line);
+                if done {
+                    break;
+                }
+            }
+            *sink.lock().expect("lock captured") = head;
+            let header = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let mut stream = stream;
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        });
+        (format!("http://{addr}/song.mp3"), captured)
+    }
+
+    /// 自定义 Referer 会进入真实下载请求；已有同大小文件仍然跳过。
+    #[test]
+    fn download_uses_custom_referer_and_skips_existing_file() {
+        let dir = temp_dir("custom-referer");
+        let dest = dir.join("song.mp3");
+        let body = fake_mp3(417);
+        let (url, captured) = serve_once("200 OK", body.clone());
+        let client = Client::new();
+        let cancel = AtomicBool::new(false);
+
+        let result = download_with(
+            &client,
+            &url,
+            "https://music.163.com/",
+            &dest,
+            Quality::Mp3_320,
+            body.len() as u64,
+            "netease|128|417",
+            &cancel,
+            &mut |_, _| {},
+        )
+        .expect("download with custom referer");
+        assert!(
+            matches!(result, DownloadResult::Downloaded { bytes } if bytes == body.len() as u64)
+        );
+        assert_eq!(fs::read(&dest).expect("read downloaded"), body);
+
+        let head = captured.lock().expect("lock captured").to_ascii_lowercase();
+        assert!(
+            head.contains("referer: https://music.163.com/"),
+            "request headers did not carry the custom referer: {head}"
+        );
+        assert!(
+            !head.contains("range:"),
+            "fresh download must not send Range: {head}"
+        );
+
+        let again = download_with(
+            &client,
+            &url,
+            "https://music.163.com/",
+            &dest,
+            Quality::Mp3_320,
+            body.len() as u64,
+            "netease|128|417",
+            &cancel,
+            &mut |_, _| {},
+        )
+        .expect("skip existing");
+        assert!(matches!(again, DownloadResult::Skipped { bytes } if bytes == body.len() as u64));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 断点续传仍发 Range，且 Referer 可配置。
+    #[test]
+    fn resumed_download_keeps_range_and_platform_referer() {
+        let dir = temp_dir("resume-referer");
+        let dest = dir.join("song.mp3");
+        let prefix = fake_mp3(100);
+        let tail = fake_mp3(300);
+        fs::write(part_path(&dest), &prefix).expect("write part");
+        fs::write(part_meta_path(&dest), "qq|320|400").expect("write part meta");
+        let (url, captured) = serve_once("206 Partial Content", tail.clone());
+        let client = Client::new();
+        let cancel = AtomicBool::new(false);
+
+        let result = download_with(
+            &client,
+            &url,
+            "https://y.qq.com/",
+            &dest,
+            Quality::Mp3_320,
+            0,
+            "qq|320|400",
+            &cancel,
+            &mut |_, _| {},
+        )
+        .expect("resume download");
+        assert!(matches!(result, DownloadResult::Downloaded { bytes } if bytes == 400));
+
+        let mut expected = prefix;
+        expected.extend_from_slice(&tail);
+        assert_eq!(fs::read(&dest).expect("read resumed"), expected);
+
+        let head = captured.lock().expect("lock captured").to_ascii_lowercase();
+        assert!(
+            head.contains("range: bytes=100-"),
+            "resumed request must carry Range: {head}"
+        );
+        assert!(
+            head.contains("referer: https://y.qq.com/"),
+            "resumed request must carry the referer: {head}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_referer_is_omitted() {
+        let client = Client::new();
+        let req = download_request(&client, "https://example.com/a.mp3", "", 0)
+            .build()
+            .expect("build request");
+        assert!(req.headers().get("Referer").is_none());
+        assert!(req.headers().get("Range").is_none());
+
+        let req = download_request(&client, "https://example.com/a.mp3", "  ", 42)
+            .build()
+            .expect("build request");
+        assert!(req.headers().get("Referer").is_none());
+        assert_eq!(
+            req.headers().get("Range").and_then(|v| v.to_str().ok()),
+            Some("bytes=42-")
+        );
+    }
+
+    #[test]
+    fn cancel_short_circuits_before_request() {
+        let dir = temp_dir("cancel-before-request");
+        let dest = dir.join("song.mp3");
+        let client = Client::new();
+        let cancel = AtomicBool::new(true);
+        let err = download_with(
+            &client,
+            "http://127.0.0.1:1/never.mp3",
+            "https://y.qq.com/",
+            &dest,
+            Quality::Mp3_320,
+            0,
+            "key",
+            &cancel,
+            &mut |_, _| {},
+        )
+        .expect_err("cancel flag must short-circuit");
+        assert!(err.downcast_ref::<Cancelled>().is_some());
+        assert!(!dest.exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

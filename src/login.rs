@@ -7,7 +7,7 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::api::USER_AGENT;
-use crate::auth::{self, Auth};
+use crate::auth::{self, Auth, SessionStatus};
 
 mod mobile;
 
@@ -40,6 +40,15 @@ impl LoginKind {
             LoginKind::QqMusic => "qqmusic",
         }
     }
+
+    /// 写入 Cookie 的登录渠道编号：1=微信，2=QQ，6=QQ音乐 App。
+    pub fn login_type(self) -> u8 {
+        match self {
+            LoginKind::Qq => 2,
+            LoginKind::Wx => 1,
+            LoginKind::QqMusic => 6,
+        }
+    }
 }
 
 pub struct LoginOpts {
@@ -59,6 +68,48 @@ pub fn login(kind: LoginKind, opts: &LoginOpts) -> Result<Auth> {
         LoginKind::Wx => wx_login(&http, opts)?,
         LoginKind::QqMusic => mobile::login(&http, opts)?,
     };
+
+    // 把登录渠道写进 Cookie：verify 与 api 层据此选择 QQ / 微信 / App 的
+    // musicu 公参风格（App 的 musickey 必须走 Android 公参，Web 公参会被判
+    // 104009 invalidq）。
+    let auth = auth.with_login_type(kind.login_type());
+
+    // 换票成功 ≠ 票据可用：落盘前真的请求一次 musicu 确认，避免把已经失效的
+    // 票据当成“已登录”写进 Cookie（线上就出现过扫码成功但 104009 的情况）。
+    println!();
+    println!("  {}", crate::ui::dim("正在校验登录态…"));
+    let status = auth.verify(opts.proxy.as_deref(), opts.insecure).context(
+        "登录换票成功，但校验登录态请求失败；为避免保存不可用票据，Cookie 未写入（请检查网络后重试）",
+    )?;
+    match &status {
+        SessionStatus::Valid { nick, vip_type, .. } => {
+            let who = if nick.is_empty() {
+                String::new()
+            } else {
+                format!("（{nick}）")
+            };
+            let vip = match *vip_type {
+                1 => "绿钻",
+                2 => "豪华绿钻",
+                _ => "非会员",
+            };
+            println!(
+                "  {}",
+                crate::ui::ok(&format!("登录态校验通过{who}，VIP：{vip}"))
+            );
+        }
+        SessionStatus::Invalid { code, msg } => bail!(
+            "登录换票成功，但服务端判定票据不可用（code={code}{}）；Cookie 未写入，请重新扫码登录",
+            if msg.is_empty() {
+                String::new()
+            } else {
+                format!("，{msg}")
+            }
+        ),
+        SessionStatus::Anonymous => bail!(
+            "登录换票成功，但校验结果仍为匿名（响应里没有可用票据）；Cookie 未写入，请重新扫码登录"
+        ),
+    }
 
     let path = write_cookie(&auth.cookie)?;
     println!();
@@ -1235,5 +1286,32 @@ mod tests {
         jar.insert("qm_keyst".to_string(), "k".to_string());
         jar.insert("uin".to_string(), "0".to_string());
         assert!(build_auth(&jar, None, "测试").is_err());
+    }
+
+    #[test]
+    fn login_kind_maps_to_cookie_login_type() {
+        assert_eq!(LoginKind::Qq.login_type(), 2);
+        assert_eq!(LoginKind::Wx.login_type(), 1);
+        assert_eq!(LoginKind::QqMusic.login_type(), 6);
+    }
+
+    #[test]
+    fn login_success_path_stamps_login_type_into_cookie() {
+        // 扫码成功后落盘前会先 with_login_type：App 渠道必须显式写 6，
+        // 否则下次启动只能靠 musickey/euin 猜。
+        let data = serde_json::json!({
+            "musickey": "W_Xtest",
+            "musicid": 123456,
+            "str_musicid": "123456",
+        });
+        let auth = build_auth(&BTreeMap::new(), Some(&data), "测试").unwrap();
+        let auth = auth.with_login_type(LoginKind::QqMusic.login_type());
+        assert_eq!(auth.login_type, Some(6));
+        assert_eq!(auth.musickey.as_deref(), Some("W_Xtest"));
+        assert!(auth.cookie.contains("login_type=6"));
+        // 重新解析（等价于下次启动读取 Cookie 文件）仍是 App 渠道。
+        let reloaded = Auth::from_cookie(&auth.cookie, "测试");
+        assert_eq!(reloaded.login_type, Some(6));
+        assert!(reloaded.logged_in);
     }
 }

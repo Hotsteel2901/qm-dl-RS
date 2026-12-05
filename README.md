@@ -1,13 +1,14 @@
 # qqmusic-dl
 
-用 Rust 写的 QQ 音乐下载器，提供 **CLI / 全屏 TUI / 本地 WebUI** 三种界面。
-三条取流通道：
+用 Rust 写的 **QQ 音乐 / 网易云音乐** 下载器，提供 **CLI / 全屏 TUI / 本地 WebUI** 三种界面。
+四条取流通道：
 
 | 通道 | 需要账号 | 音质 |
 | --- | --- | --- |
 | QQ 原生直链（vkey） | 免费曲目不需要；会员曲目需要 | 128k / 320k / FLAC |
 | 匿名镜像（咪咕 / 酷我 / 网易） | **完全不需要** | 128k MP3 整曲 |
 | 会员票据桥（serve / --bridge） | 签发端需要，下载端不需要 | 320k / FLAC |
+| 网易云 weapi（黑胶 VIP） | VIP 曲目需要登录 | 128k / 320k / FLAC |
 
 - **匿名可用**：免费曲目走 QQ 直链；QQ 判定 VIP 的曲目，自动切匿名镜像取整曲 MP3
 - **整曲校验**：下载后自己解析 MP3/FLAC/M4A 帧算时长，和 QQ 的 interval 对不上就删文件报错
@@ -16,7 +17,8 @@
 - **扫码登录**：QQ / 微信 / QQ音乐 App 三种二维码登录，Cookie 自动落盘，不用手动复制
 - **元数据与封面写入**：下载后自动将标题、歌手、专辑、发行日期、音轨号、专辑封面与内嵌歌词写入 MP3 / FLAC / M4A 标签（`--no-metadata` 可关闭）
 - **逐行歌词（.lrc）**：自动拉取并保存同目录逐行歌词，支持中英/中日双语合并（`--no-lyrics` 可关闭，也可 `lyric` 子命令单独获取）
-- **三种界面**：同一套取流引擎，CLI 适合脚本，TUI 适合终端，WebUI 适合浏览器；WebUI 是单文件内嵌前端，零构建、零 CDN、离线可用
+- **网易云音乐支持**：`--source netease` 切到网易云曲库（搜索 / 详情 / 歌词 / 下载），支持 App 扫码登录（`login netease`）与黑胶 VIP 取流，纯 Rust 实现 weapi 签名（AES-128-CBC + RSA-1024），不依赖外部加密库
+- **三种界面**：同一套取流引擎，CLI 适合脚本，TUI 适合终端，WebUI 适合浏览器；WebUI 是单文件内嵌前端，零构建、零 CDN、离线可用（网易云目前走 CLI）
 - **断点续传更安全**：.part 记录音源/音质标记，换源不会错拼；同名文件更大时保留、更小时才升级覆盖（避免 128k 降级版毁掉已有 320k）
 - **搜索双通道**：`search_for_qq_cp` 主用，旧 `client_search_cp` 自动兜底
 - **清晰的终端 UI**：搜索结果直接带歌曲 ID，窄终端自适应布局，彩色状态提示（管道自动关闭颜色），每一步都有中文说明和失败建议
@@ -58,8 +60,21 @@
     # 跳过写入元数据或跳过下载逐行歌词
     qqmusic-dl download 0048Ts0Q0oi3Ti --no-metadata --no-lyrics
 
+    # 网易云音乐：搜索 / 详情 / 下载（--source netease 切换曲库）
+    qqmusic-dl --source netease search "恋曲1990" -n 5
+    qqmusic-dl --source netease download 109198 -q flac -o ~/Music
+    qqmusic-dl --source netease download 109198 --dry-run
+    qqmusic-dl --source netease get "恋曲1990 罗大佑" -n 1
+
+    # 也可以直接贴网易云链接 / 纯数字 ID，自动识别平台
+    qqmusic-dl download "https://music.163.com/#/song?id=109198" -q 320 -o ~/Music
+
+    # 网易云扫码登录（Cookie 写入 ~/.config/qqmusic-dl/netease-cookie.txt）
+    qqmusic-dl login netease
+
     # 单独获取逐行歌词（打印 LRC / 保存 .lrc / 输出结构化 JSON）
     qqmusic-dl lyric 0039MnYb0qxYhV
+    qqmusic-dl --source netease lyric 109198 -o 恋曲1990.lrc
     qqmusic-dl lyric 0039MnYb0qxYhV -o 晴天.lrc
     qqmusic-dl lyric 0039MnYb0qxYhV --json
 
@@ -165,11 +180,13 @@ Cookie 同步到该文件。
     qqmusic-dl login wx        # 微信扫码
     qqmusic-dl login qq        # QQ 扫码
     qqmusic-dl login qqmusic   # QQ音乐 App 扫码（同一个码也支持手机 QQ / 微信）
+    qqmusic-dl login netease   # 网易云音乐 App 扫码（写入 netease-cookie.txt）
 
 终端里会直接把二维码画出来（半块字符渲染、行高按 2:1 折算、四周留静默区，手机能扫），
 并给出 3～4 步中文操作提示；同时把服务端下发的原始图片存到
 ~/.cache/qqmusic-dl/qr-*.{png,jpg} 并用 xdg-open 打开。
 扫完确认，Cookie 自动写入 ~/.config/qqmusic-dl/cookie.txt（权限 0600），
+网易云扫码写入 ~/.config/qqmusic-dl/netease-cookie.txt（同样 0600），
 之后所有命令都不用再传 --cookie。用 `--cookie-file 自定义路径` 时，登录成功后
 会把 Cookie 同步到该文件；`--cookie` 或 `QQMUSIC_COOKIE` 的优先级更高，
 如果设置了它们，TUI / WebUI 会禁用扫码登录，CLI 登录后也会提示这一点。
@@ -195,6 +212,29 @@ QQ音乐 App 下发 PNG data URL；程序按字节魔数判断，不信扩展名
 Cookie 也可以放在 ~/.config/qqmusic-dl/cookie.txt，
 或用 --cookie / --cookie-file 指定。
 
+### 网易云音乐（黑胶 VIP）
+
+    qqmusic-dl login netease                 # 网易云音乐 App 扫码，Cookie 落盘
+    qqmusic-dl auth                          # 同时显示 QQ 与网易云登录态（在线校验会员等级）
+    qqmusic-dl --source netease search 恋曲1990 -n 5
+    qqmusic-dl --source netease download 109198 -q flac -o ~/Music
+
+也可以手工传 Cookie（优先级：`--netease-cookie` > `NETEASE_COOKIE` >
+`--netease-cookie-file` > `~/.config/qqmusic-dl/netease-cookie.txt`）：
+
+    export NETEASE_COOKIE='MUSIC_U=...; __csrf=...; os=pc'
+    qqmusic-dl auth                          # 会调 /api/nuser/account/get 校验并显示会员类型
+
+网易云通道的行为：
+
+- 取流走 `/weapi/song/enhance/player/url/v1`，签名算法（AES-128-CBC ×2 +
+  RSA-1024）是纯 Rust 实现，单测里锁了独立 Python 实现生成的参考向量；
+- 黑胶 VIP 曲目按会员权益签发整曲直链，默认 `-q 320` 是 320k MP3，`-q flac`
+  是 FLAC 无损；无权益时逐级降档，仍不可用则明确报错（不会用试听片段冒充整曲）；
+- 直链带 `expi=1200`（20 分钟有效）的 CDN 签名，过期重取即可；
+- 免费 / 低音质免费曲目匿名即可下载 128k MP3；
+- 网易云曲库目前只在 CLI 中提供（TUI / WebUI 仍为 QQ 音乐曲库）。
+
 ### 票据桥（把会员接口「匿名化」）
 
 会员账号签出来的直链是 bearer token：不校验 Cookie，也不绑 IP，2 小时内谁拿到谁能下。
@@ -218,11 +258,11 @@ Cookie 也可以放在 ~/.config/qqmusic-dl/cookie.txt，
 
 ## 音质
 
-| 参数 | QQ 前缀 | 匿名镜像 |
-| --- | --- | --- |
-| -q 128 | M500 | 128k MP3 |
-| -q 320（默认） | M800 | 128k MP3 |
-| -q flac | F000 | 128k MP3 |
+| 参数 | QQ 前缀 | 匿名镜像 | 网易云 level |
+| --- | --- | --- | --- |
+| -q 128 | M500 | 128k MP3 | standard（128k MP3） |
+| -q 320（默认） | M800 | 128k MP3 | exhigh（320k MP3） |
+| -q flac | F000 | 128k MP3 | lossless（FLAC） |
 
 QQ 前缀映射经真实下载 + 帧解析校验。
 匿名镜像只有 128k —— 咪咕 / 酷我 / 网易对匿名用户只放标准音质，
@@ -246,7 +286,9 @@ CDN 直连无 vkey 一律 403，试听 vkey 换路径也 403。
 镜像取到的不是 QQ 的音频，是同一首歌在其它平台的公开免费流；
 跨平台匹配靠「曲名 + 歌手 + 版本标记 + 时长」四重校验，宁可不下载也不拿伴奏/翻唱冒充。
 
-完整的抓包与逆向记录见 [docs/REVERSE-ENGINEERING.md](docs/REVERSE-ENGINEERING.md)。
+完整的抓包与逆向记录见 [docs/REVERSE-ENGINEERING.md](docs/REVERSE-ENGINEERING.md)
+（QQ 音乐）与 [docs/REVERSE-ENGINEERING-NETEASE.md](docs/REVERSE-ENGINEERING-NETEASE.md)
+（网易云音乐 weapi / 黑胶 VIP 签发 / 扫码登录）。
 
 ---
 
@@ -255,6 +297,10 @@ CDN 直连无 vkey 一律 403，试听 vkey 换路径也 403。
 | 文件 | 职责 |
 | --- | --- |
 | src/api.rs | QQ 搜索（双接口兜底）/ 详情 / vkey 取流 |
+| src/netease/client.rs | 网易云登录态 / 搜索 / 详情 / 歌词 / weapi 取流 / 账号信息 |
+| src/netease/crypto.rs | weapi 签名：AES-128-CBC ×2 + RSA-1024（纯 Rust，带参考向量单测） |
+| src/netease/flow.rs | 网易云下载流程（取流回退 / 断点续传 / 时长校验 / 标签歌词） |
+| src/netease/login.rs | 网易云 App 扫码登录（unikey + 轮询 + Set-Cookie 收票） |
 | src/auth.rs | Cookie 解析、uin 归一化、g_tk（hash33） |
 | src/mirror.rs | 匿名镜像：咪咕 / 酷我 / 网易 + 匹配打分 |
 | src/bridge.rs | 票据桥：serve 端签发、client 端消费 |

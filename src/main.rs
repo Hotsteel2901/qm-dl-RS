@@ -7,6 +7,7 @@ mod login;
 mod lyric;
 mod metadata;
 mod mirror;
+mod netease;
 mod probe;
 mod tui;
 mod ui;
@@ -19,23 +20,53 @@ use auth::Auth;
 use clap::{CommandFactory, Parser, Subcommand};
 use flow::FlowEvent;
 use indicatif::{ProgressBar, ProgressStyle};
+use netease::{Client as NeteaseClient, NeteaseAuth, Song as NeteaseSong};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// 曲库来源选择。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum Source {
+    /// 自动：网易云链接 / 纯数字 ID 判为网易云，其余走 QQ 音乐
+    #[value(name = "auto")]
+    Auto,
+    #[value(name = "qq", alias = "qqmusic")]
+    Qq,
+    #[value(name = "netease", alias = "163", alias = "wy", alias = "wangyi")]
+    Netease,
+}
+
+impl Source {
+    /// 单曲参数是否应该走网易云（用于 download 的逐首自动识别）。
+    fn is_netease_arg(self, arg: &str) -> bool {
+        match self {
+            Source::Netease => netease::parse_song_id(arg).is_some(),
+            Source::Qq => false,
+            Source::Auto => netease::is_netease_link(arg) || netease::parse_song_id(arg).is_some(),
+        }
+    }
+
+    /// 搜索 / 歌词这类没有 ID 语义的命令：只有显式 --source netease 才切。
+    fn prefers_netease(self) -> bool {
+        matches!(self, Source::Netease)
+    }
+}
 
 #[derive(Parser)]
 #[command(
     name = "qqmusic-dl",
     version,
-    about = "QQ音乐下载器：账号直链 / 匿名镜像 / 会员票据桥",
-    long_about = "QQ音乐下载器：账号直链 / 匿名镜像 / 会员票据桥。\n\n\
-                  取流顺序：QQ 原生 vkey 直链 → 匿名镜像（咪咕/酷我/网易，128k）→ 官方 60 秒试听。\n\
-                  需要 320k / FLAC 的 VIP 曲目时，请先 login，或使用会员票据桥。",
+    about = "QQ音乐 / 网易云下载器：账号直链 / 匿名镜像 / 会员票据桥",
+    long_about = "QQ音乐 / 网易云音乐下载器，支持 CLI / TUI / WebUI。\n\n\
+                  QQ 取流：原生 vkey 直链 → 匿名镜像（咪咕/酷我/网易，128k）→ 官方 60 秒试听。\n\
+                  网易云取流：weapi 签名取流（VIP 曲目按会员权益签发 320k / FLAC 直链）。\n\
+                  需要 VIP 音质时先登录：qqmusic-dl login qqmusic（QQ）/ login netease（网易云）。",
     after_help = "常用示例：\n  \
                   qqmusic-dl search \"晴天 周杰伦\" -n 5\n  \
                   qqmusic-dl download 0039MnYb0qxYhV -q flac -o ~/Music\n  \
                   qqmusic-dl --anon get \"晴天 周杰伦\" -n 1\n  \
-                  qqmusic-dl login qqmusic        # QQ音乐 App 扫码\n  \
+                  qqmusic-dl login qqmusic        # QQ音乐 App 扫码\n  qqmusic-dl login netease        # 网易云音乐 App 扫码\n  qqmusic-dl --source netease download 109198 -q flac\n  \
                   qqmusic-dl tui                  # 全屏终端界面\n  \
                   qqmusic-dl web --open           # 本地 WebUI\n  \
                   qqmusic-dl serve -p 8080        # 会员票据桥\n  \
@@ -65,6 +96,18 @@ struct Cli {
     /// 匿名镜像源：auto | migu | kuwo | netease | off
     #[arg(long, global = true, default_value = "auto")]
     mirror: String,
+
+    /// 曲库来源：auto（默认，按歌曲 ID/链接自动识别）| qq | netease
+    #[arg(long, global = true, default_value = "auto")]
+    source: Source,
+
+    /// 网易云音乐 Cookie（MUSIC_U=...; __csrf=...）；也可用 NETEASE_COOKIE 环境变量
+    #[arg(long, global = true)]
+    netease_cookie: Option<String>,
+
+    /// 网易云 Cookie 文件（默认 ~/.config/qqmusic-dl/netease-cookie.txt）
+    #[arg(long, global = true)]
+    netease_cookie_file: Option<PathBuf>,
 
     /// 跳过下载后的整曲时长校验
     #[arg(long, global = true)]
@@ -208,13 +251,14 @@ enum CliCommand {
         bind: String,
     },
 
-    /// 扫码登录（qq / wx / qqmusic），Cookie 自动写入 ~/.config/qqmusic-dl/cookie.txt
+    /// 扫码登录（qq / wx / qqmusic / netease），Cookie 自动写入 ~/.config/qqmusic-dl/
     ///
-    /// qqmusic = QQ音乐 App 扫码（同一个码也支持手机 QQ / 微信）。
+    /// qqmusic = QQ音乐 App 扫码（同一个码也支持手机 QQ / 微信）；
+    /// netease = 网易云音乐 App 扫码（写入 netease-cookie.txt）。
     Login {
-        /// 登录方式：qq | wx | qqmusic（QQ音乐 App）
+        /// 登录方式：qq | wx | qqmusic（QQ音乐 App）| netease（网易云）
         #[arg(default_value = "qq")]
-        kind: login::LoginKind,
+        kind: String,
         /// 不自动用 xdg-open 打开二维码图片
         #[arg(long)]
         no_open: bool,
@@ -303,6 +347,16 @@ fn run() -> Result<()> {
         bridge: None,
     };
 
+    // 网易云登录态与 QQ 相互独立：--anon 会同时强制两个平台匿名。
+    let netease_auth = if cli.anon {
+        NeteaseAuth::anonymous()
+    } else {
+        NeteaseAuth::load(
+            cli.netease_cookie.as_deref(),
+            cli.netease_cookie_file.as_deref(),
+        )?
+    };
+
     let cmd = match cli.cmd {
         Some(cmd) => cmd,
         None => {
@@ -327,6 +381,7 @@ fn run() -> Result<()> {
     match cmd {
         CliCommand::Auth => {
             print_auth(&auth);
+            print_qq_session_check(&auth, cli.proxy.as_deref(), cli.insecure);
             println!(
                 "  {} {}",
                 ui::label("默认 Cookie 文件"),
@@ -339,6 +394,20 @@ fn run() -> Result<()> {
                     "提示: 换账号可执行 login qq / login wx / login qqmusic；--anon 强制纯匿名。"
                 )
             );
+            println!();
+            print_netease_auth(&netease_auth, cli.proxy.as_deref(), cli.insecure);
+            println!(
+                "  {} {}",
+                ui::label("网易云 Cookie 文件"),
+                cli.netease_cookie_file
+                    .clone()
+                    .unwrap_or_else(netease::default_cookie_path)
+                    .display()
+            );
+            println!(
+                "  {}",
+                ui::dim("提示: 网易云换账号执行 login netease；--source netease 切换曲库来源。")
+            );
             Ok(())
         }
 
@@ -347,6 +416,23 @@ fn run() -> Result<()> {
             limit,
             json,
         } => {
+            if cli.source.prefers_netease() {
+                let client =
+                    NeteaseClient::new(netease_auth.clone(), cli.proxy.as_deref(), cli.insecure)?;
+                print_netease_auth_brief(client.auth());
+                let songs = client.search(&keyword, limit)?;
+                if songs.is_empty() {
+                    println!("{}", ui::warn("没有找到结果"));
+                    println!("  {}", ui::dim("试试更短的关键词，或「歌名 歌手」。"));
+                    return Ok(());
+                }
+                if json {
+                    print_netease_json(&songs)?;
+                } else {
+                    print_netease_table(&songs);
+                }
+                return Ok(());
+            }
             let client = QqClient::new(auth, cli.proxy.as_deref(), cli.insecure)?;
             let songs = client.search(&keyword, limit)?;
             if songs.is_empty() {
@@ -366,20 +452,25 @@ fn run() -> Result<()> {
             out,
             quality,
             bridge,
-        } => tui::run(tui::Options {
-            out,
-            quality,
-            mirror: cli.mirror,
-            verify: !cli.no_verify,
-            metadata: !cli.no_metadata,
-            lyrics: !cli.no_lyrics,
-            bridge,
-            proxy: cli.proxy,
-            insecure: cli.insecure,
-            anon: cli.anon,
-            cookie: cli.cookie,
-            cookie_file: cli.cookie_file,
-        }),
+        } => {
+            if cli.source.prefers_netease() {
+                bail!("TUI 目前只支持 QQ 音乐曲库；网易云请用 CLI：qqmusic-dl --source netease search / download");
+            }
+            tui::run(tui::Options {
+                out,
+                quality,
+                mirror: cli.mirror,
+                verify: !cli.no_verify,
+                metadata: !cli.no_metadata,
+                lyrics: !cli.no_lyrics,
+                bridge,
+                proxy: cli.proxy,
+                insecure: cli.insecure,
+                anon: cli.anon,
+                cookie: cli.cookie,
+                cookie_file: cli.cookie_file,
+            })
+        }
 
         CliCommand::Web {
             port,
@@ -388,23 +479,28 @@ fn run() -> Result<()> {
             quality,
             open,
             bridge,
-        } => web::serve(web::Options {
-            port,
-            bind,
-            out,
-            quality,
-            open,
-            bridge,
-            mirror: cli.mirror,
-            verify: !cli.no_verify,
-            metadata: !cli.no_metadata,
-            lyrics: !cli.no_lyrics,
-            proxy: cli.proxy,
-            insecure: cli.insecure,
-            anon: cli.anon,
-            cookie: cli.cookie,
-            cookie_file: cli.cookie_file,
-        }),
+        } => {
+            if cli.source.prefers_netease() {
+                bail!("WebUI 目前只支持 QQ 音乐曲库；网易云请用 CLI：qqmusic-dl --source netease search / download");
+            }
+            web::serve(web::Options {
+                port,
+                bind,
+                out,
+                quality,
+                open,
+                bridge,
+                mirror: cli.mirror,
+                verify: !cli.no_verify,
+                metadata: !cli.no_metadata,
+                lyrics: !cli.no_lyrics,
+                proxy: cli.proxy,
+                insecure: cli.insecure,
+                anon: cli.anon,
+                cookie: cli.cookie,
+                cookie_file: cli.cookie_file,
+            })
+        }
 
         CliCommand::Download {
             songs,
@@ -416,8 +512,15 @@ fn run() -> Result<()> {
             play,
             bridge: bridge_base,
         } => {
-            let client = QqClient::new(auth, cli.proxy.as_deref(), cli.insecure)?;
-            print_auth_brief(client.auth());
+            let qq_client = QqClient::new(auth.clone(), cli.proxy.as_deref(), cli.insecure)?;
+            let ne_client =
+                NeteaseClient::new(netease_auth.clone(), cli.proxy.as_deref(), cli.insecure)?;
+            let has_netease = songs.iter().any(|arg| cli.source.is_netease_arg(arg));
+            if has_netease {
+                print_netease_auth_brief(ne_client.auth());
+            } else {
+                print_auth_brief(qq_client.auth());
+            }
             let opts = Opts {
                 bridge: bridge_base,
                 ..opts
@@ -425,11 +528,32 @@ fn run() -> Result<()> {
             let total = songs.len();
             let mut failures: Vec<(String, anyhow::Error)> = Vec::new();
             for (i, arg) in songs.iter().enumerate() {
+                if cli.source.is_netease_arg(arg) {
+                    let result = netease::parse_song_id(arg)
+                        .ok_or_else(|| anyhow::anyhow!("无法解析网易云歌曲 ID: {arg}"))
+                        .map(|id| {
+                            println!("\n[{}/{}] 获取网易云详情: {}", i + 1, total, id);
+                            id
+                        })
+                        .and_then(|id| ne_client.detail(id))
+                        .and_then(|song| {
+                            netease_download_song(
+                                &ne_client, &song, quality, &out, dry_run, preview, play, &opts,
+                            )
+                        });
+                    if let Err(e) = result {
+                        if total > 1 {
+                            eprintln!("  {}", ui::failed(&format!("{arg}（{e:#}）")));
+                        }
+                        failures.push((arg.clone(), e));
+                    }
+                    continue;
+                }
                 let mid = util::parse_mid(arg);
                 println!("\n[{}/{}] 获取详情: {}", i + 1, total, mid);
-                let result = client.detail(&mid).and_then(|song| {
+                let result = qq_client.detail(&mid).and_then(|song| {
                     download_song(
-                        &client, &song, quality, &out, dry_run, preview, no_preview, play, &opts,
+                        &qq_client, &song, quality, &out, dry_run, preview, no_preview, play, &opts,
                     )
                 });
                 if let Err(e) = result {
@@ -453,6 +577,43 @@ fn run() -> Result<()> {
             play,
             bridge: bridge_base,
         } => {
+            if cli.source.prefers_netease() {
+                let client =
+                    NeteaseClient::new(netease_auth.clone(), cli.proxy.as_deref(), cli.insecure)?;
+                print_netease_auth_brief(client.auth());
+                let opts = Opts {
+                    bridge: bridge_base,
+                    ..opts
+                };
+                let songs = client.search(&keyword, limit)?;
+                if songs.is_empty() {
+                    println!("{}", ui::warn("没有找到结果"));
+                    println!("  {}", ui::dim("试试更短的关键词，或「歌名 歌手」。"));
+                    return Ok(());
+                }
+                let total = songs.len();
+                let mut failures: Vec<(String, anyhow::Error)> = Vec::new();
+                for (i, song) in songs.iter().enumerate() {
+                    println!(
+                        "\n[{}/{}] {} - {}  {}",
+                        i + 1,
+                        total,
+                        song.artist_str(),
+                        song.name,
+                        ui::id(&song.id.to_string())
+                    );
+                    let result = netease_download_song(
+                        &client, song, quality, &out, dry_run, preview, play, &opts,
+                    );
+                    if let Err(e) = result {
+                        if total > 1 {
+                            eprintln!("  {}", ui::failed(&format!("{}（{e:#}）", song.name)));
+                        }
+                        failures.push((song.name.clone(), e));
+                    }
+                }
+                return finish_batch(failures, total);
+            }
             let client = QqClient::new(auth, cli.proxy.as_deref(), cli.insecure)?;
             print_auth_brief(client.auth());
             let opts = Opts {
@@ -498,6 +659,11 @@ fn run() -> Result<()> {
             quality,
             json,
         } => {
+            if cli.source.prefers_netease() {
+                bail!(
+                    "票据桥（mint / serve）只对 QQ 音乐有用；网易云直链自带 20 分钟有效期，可用 --source netease download <ID> --dry-run 直接查看。"
+                );
+            }
             let client = QqClient::new(auth, cli.proxy.as_deref(), cli.insecure)?;
             if !client.auth().logged_in {
                 bail!(
@@ -530,6 +696,9 @@ fn run() -> Result<()> {
         }
 
         CliCommand::Serve { port, bind } => {
+            if cli.source.prefers_netease() {
+                bail!("票据桥（serve）只对 QQ 音乐有用；网易云请直接在持有会员账号的机器上下载。");
+            }
             bridge::serve(port, &bind, auth, cli.proxy.as_deref(), cli.insecure)
         }
 
@@ -538,9 +707,38 @@ fn run() -> Result<()> {
             no_open,
             timeout,
         } => {
+            let kind = kind.to_ascii_lowercase();
+            let timeout = std::time::Duration::from_secs(timeout.max(30));
+            if matches!(
+                kind.as_str(),
+                "netease" | "163" | "wy" | "wangyi" | "netease-music"
+            ) {
+                let opts = netease::LoginOptions {
+                    timeout,
+                    proxy: cli.proxy.clone(),
+                    insecure: cli.insecure,
+                };
+                let auth = netease::login::login(&opts)?;
+                let path = cli
+                    .netease_cookie_file
+                    .clone()
+                    .unwrap_or_else(netease::default_cookie_path);
+                netease::write_cookie_file(&path, &auth.cookie)?;
+                println!();
+                println!("  {}", ui::done("网易云登录成功"));
+                println!("  {} {}", ui::label("Cookie 已写入"), path.display());
+                print_netease_auth(&auth, cli.proxy.as_deref(), cli.insecure);
+                return Ok(());
+            }
+            let kind = match kind.as_str() {
+                "qq" => login::LoginKind::Qq,
+                "wx" | "wechat" => login::LoginKind::Wx,
+                "qqmusic" | "app" | "mobile" | "client" => login::LoginKind::QqMusic,
+                other => bail!("未知登录方式: {other}（可选 qq / wx / qqmusic / netease）"),
+            };
             let opts = login::LoginOpts {
                 open_browser: !no_open,
-                timeout: std::time::Duration::from_secs(timeout.max(30)),
+                timeout,
                 proxy: cli.proxy.clone(),
                 insecure: cli.insecure,
             };
@@ -572,47 +770,22 @@ fn run() -> Result<()> {
         }
 
         CliCommand::Lyric { song, out, json } => {
+            if cli.source.is_netease_arg(&song) {
+                let client =
+                    NeteaseClient::new(netease_auth.clone(), cli.proxy.as_deref(), cli.insecure)?;
+                let id = netease::parse_song_id(&song)
+                    .ok_or_else(|| anyhow::anyhow!("无法解析网易云歌曲 ID: {song}"))?;
+                let Some(data) = client.lyric(id)? else {
+                    bail!("歌曲 {id} 暂无可用网易云歌词");
+                };
+                return print_lyric(&data, &id.to_string(), out, json);
+            }
             let client = QqClient::new(auth, cli.proxy.as_deref(), cli.insecure)?;
             let mid = util::parse_mid(&song);
             let Some(data) = lyric::fetch(&client, &mid)? else {
                 bail!("歌曲 {mid} 暂无可用歌词");
             };
-            if let Some(path) = out {
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                }
-                let content = if data.lrc.ends_with('\n') {
-                    data.lrc.clone()
-                } else {
-                    format!("{}\n", data.lrc)
-                };
-                std::fs::write(&path, content.as_bytes())?;
-                if json {
-                    let mut val = data.to_json(&mid);
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert(
-                            "path".to_string(),
-                            serde_json::json!(path.display().to_string()),
-                        );
-                    }
-                    println!("{}", serde_json::to_string_pretty(&val)?);
-                } else {
-                    println!(
-                        "  {} {}（{} 行{}）",
-                        ui::done("歌词已保存"),
-                        path.display(),
-                        data.lines.len(),
-                        if data.has_trans { "，含翻译" } else { "" }
-                    );
-                }
-            } else if json {
-                println!("{}", serde_json::to_string_pretty(&data.to_json(&mid))?);
-            } else {
-                println!("{}", data.lrc);
-            }
-            Ok(())
+            print_lyric(&data, &mid, out, json)
         }
     }
 }
@@ -769,12 +942,7 @@ impl CliReporter {
                 println!("  {} 已写入标签{suffix}", ui::done("元数据"));
             }
             FlowEvent::LyricsSaved { path, lines } => {
-                println!(
-                    "  {} {}（{} 行）",
-                    ui::done("歌词"),
-                    path.display(),
-                    lines
-                );
+                println!("  {} {}（{} 行）", ui::done("歌词"), path.display(), lines);
             }
         }
     }
@@ -980,3 +1148,301 @@ fn truncate_display(s: &str, width: usize) -> String {
     }
     out
 }
+
+// ==================== 网易云相关输出与下载入口 ====================
+
+/// 网易云单曲下载：与 QQ 共用 FlowEvent 渲染，但走 netease::flow。
+#[allow(clippy::too_many_arguments)]
+fn netease_download_song(
+    client: &NeteaseClient,
+    song: &NeteaseSong,
+    quality: Quality,
+    out: &Path,
+    dry_run: bool,
+    preview_only: bool,
+    play: bool,
+    opts: &Opts,
+) -> Result<()> {
+    if preview_only {
+        bail!("网易云暂不支持 --preview（官方试听片段）；请按整曲下载，或去掉该参数。");
+    }
+    println!(
+        "  {}  {}  {}",
+        ui::bold(&song.name),
+        ui::dim(&song.artist_str()),
+        ui::dim(quality.label())
+    );
+    let request = netease::flow::Request {
+        quality,
+        out: out.to_path_buf(),
+        dry_run,
+        verify: opts.verify,
+        metadata: opts.metadata,
+        lyrics: opts.lyrics,
+        cancel: None,
+    };
+    let mut reporter = CliReporter::new();
+    let result = netease::flow::execute(client, song, &request, &mut |event| reporter.event(event));
+    reporter.finish();
+    match result? {
+        flow::Outcome::DryRun { url, .. } => {
+            println!("  {} {}", ui::label("地址"), url);
+        }
+        flow::Outcome::Downloaded { path, .. } if play => util::play_file(&path),
+        flow::Outcome::Downloaded { .. } => {}
+    }
+    Ok(())
+}
+
+/// 歌词落盘 / 打印；两个平台共用。
+fn print_lyric(
+    data: &lyric::LyricData,
+    song_id: &str,
+    out: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    if let Some(path) = out {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let content = if data.lrc.ends_with('\n') {
+            data.lrc.clone()
+        } else {
+            format!("{}\n", data.lrc)
+        };
+        std::fs::write(&path, content.as_bytes())?;
+        if json {
+            let mut value = data.to_json(song_id);
+            if let Some(object) = value.as_object_mut() {
+                object.insert(
+                    "path".to_string(),
+                    serde_json::json!(path.display().to_string()),
+                );
+            }
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        } else {
+            println!(
+                "  {} {}（{} 行{}）",
+                ui::done("歌词已保存"),
+                path.display(),
+                data.lines.len(),
+                if data.has_trans { "，含翻译" } else { "" }
+            );
+        }
+    } else if json {
+        println!("{}", serde_json::to_string_pretty(&data.to_json(song_id))?);
+    } else {
+        println!("{}", data.lrc);
+    }
+    Ok(())
+}
+
+fn print_netease_auth_brief(auth: &NeteaseAuth) {
+    if auth.logged_in() {
+        println!(
+            "  {} {}",
+            ui::label("网易云登录态"),
+            ui::ok(&format!("已登录（来源: {}）", auth.source))
+        );
+    } else {
+        println!(
+            "  {} {}",
+            ui::label("网易云登录态"),
+            ui::warn("匿名（仅免费 / 低音质免费曲目可下，VIP 曲目需 login netease）")
+        );
+    }
+}
+
+fn print_netease_auth(auth: &NeteaseAuth, proxy: Option<&str>, insecure: bool) {
+    if !auth.logged_in() {
+        println!("  {} {}", ui::label("网易云登录态"), ui::warn("匿名"));
+        println!(
+            "  {}",
+            ui::dim("免费曲目可直接下载；VIP 曲目需要登录：qqmusic-dl login netease")
+        );
+        return;
+    }
+    match NeteaseClient::new(auth.clone(), proxy, insecure).and_then(|client| client.account()) {
+        Ok(account) if account.logged_in => {
+            println!(
+                "  {} {}（uid={}, {}, 昵称={}, 来源: {}）",
+                ui::label("网易云登录态"),
+                ui::ok("已登录"),
+                account.uid,
+                account.vip_label(),
+                if account.nickname.is_empty() {
+                    "-"
+                } else {
+                    account.nickname.as_str()
+                },
+                auth.source
+            );
+            println!(
+                "  {}",
+                ui::dim("再执行 --source netease download <ID> 即可按会员权益签发直链。")
+            );
+        }
+        Ok(_) => {
+            println!(
+                "  {} {}",
+                ui::label("网易云登录态"),
+                ui::warn("Cookie 存在，但服务端未识别为登录（可能已过期，请重新 login netease）")
+            );
+        }
+        Err(error) => {
+            println!(
+                "  {} {}",
+                ui::label("网易云登录态"),
+                ui::warn(&format!("本地 Cookie 已加载，但在线校验失败: {error:#}"))
+            );
+        }
+    }
+}
+
+fn print_netease_table(songs: &[NeteaseSong]) {
+    let term_width = console::Term::stdout().size().1 as usize;
+    let (name_w, artist_w, album_w) = if term_width >= 110 {
+        (26, 16, 20)
+    } else if term_width >= 88 {
+        (18, 12, 12)
+    } else {
+        (16, 10, 0)
+    };
+    let mut header = format!(
+        "{:>3}  {} {} {}",
+        "#",
+        pad("网易云ID", 10),
+        pad("歌名", name_w),
+        pad("歌手", artist_w)
+    );
+    if album_w > 0 {
+        header.push_str(&format!(" {} ", pad("专辑", album_w)));
+    }
+    header.push_str(&format!("{:>5}  {}", "时长", "曲库音质"));
+    println!("{}", ui::bold(&header));
+
+    for (i, song) in songs.iter().enumerate() {
+        let mut line = format!(
+            "{:>3}  {} {} {}",
+            i + 1,
+            ui::id(&pad(&song.id.to_string(), 10)),
+            pad(&song.name, name_w),
+            pad(&song.artist_str(), artist_w)
+        );
+        if album_w > 0 {
+            line.push_str(&format!(" {} ", pad(&song.album, album_w)));
+        }
+        let quality_text = song.quality_flags();
+        let quality_display = if quality_text == "-" {
+            ui::dim("-")
+        } else {
+            ui::ok(&quality_text)
+        };
+        line.push_str(&format!("{:>5}  {}", song.duration_str(), quality_display));
+        println!("{line}");
+    }
+    println!();
+    println!(
+        "  {} 共 {} 首 · 直接下载：{}",
+        ui::dim("提示:"),
+        songs.len(),
+        ui::bold("qqmusic-dl --source netease download <网易云ID>")
+    );
+}
+
+fn print_netease_json(songs: &[NeteaseSong]) -> Result<()> {
+    let arr: Vec<_> = songs
+        .iter()
+        .map(|song| {
+            serde_json::json!({
+                "id": song.id,
+                "name": song.name,
+                "subtitle": song.subtitle,
+                "artists": song.artists,
+                "album": song.album,
+                "album_id": song.album_id,
+                "cover_url": song.cover_url(),
+                "duration": song.duration,
+                "fee": song.fee,
+                "publish_time": song.publish_time,
+                "year": song.year(),
+                "track_number": song.track_number,
+                "disc_number": song.disc_number,
+                "max_level": song.max_level,
+                "quality_flags": song.quality_flags(),
+            })
+        })
+        .collect();
+    println!("{}", serde_json::to_string_pretty(&arr)?);
+    Ok(())
+}
+
+
+/// QQ 登录态在线校验：区分「只是有 Cookie」和「服务端认可这张票据」。
+fn print_qq_session_check(login: &Auth, proxy: Option<&str>, insecure: bool) {
+    if !login.logged_in {
+        println!(
+            "  {} {}",
+            ui::label("QQ 登录态校验"),
+            ui::dim("匿名（未发起在线校验；免费曲目可直接下）")
+        );
+        return;
+    }
+    match login.verify(proxy, insecure) {
+        Ok(auth::SessionStatus::Valid {
+            nick,
+            vip_type,
+            uin,
+        }) => {
+            let vip = match vip_type {
+                0 => "无会员".to_string(),
+                1 => "绿钻".to_string(),
+                2 => "豪华绿钻".to_string(),
+                other => format!("会员类型 {other}"),
+            };
+            let nick_part = if nick.is_empty() {
+                String::new()
+            } else {
+                format!("，{nick}")
+            };
+            println!(
+                "  {} {}（uin={}{}，{}）",
+                ui::label("QQ 登录态校验"),
+                ui::ok("有效"),
+                ui::id(&util::mask(&uin)),
+                nick_part,
+                vip
+            );
+        }
+        Ok(auth::SessionStatus::Invalid { code, msg }) => {
+            let detail = if msg.is_empty() {
+                format!("（code={code}）")
+            } else {
+                format!("（code={code}, {msg}）")
+            };
+            println!(
+                "  {} {}{}",
+                ui::label("QQ 登录态校验"),
+                ui::warn("已失效"),
+                detail
+            );
+            println!(
+                "  {}",
+                ui::dim("下一步: 重新执行 qqmusic-dl login qqmusic（或 login qq / login wx）")
+            );
+        }
+        Ok(auth::SessionStatus::Anonymous) => {
+            println!("  {} {}", ui::label("QQ 登录态校验"), ui::dim("匿名"));
+        }
+        Err(error) => {
+            println!(
+                "  {} {}",
+                ui::label("QQ 登录态校验"),
+                ui::warn(&format!("在线校验失败: {error:#}"))
+            );
+        }
+    }
+}
+

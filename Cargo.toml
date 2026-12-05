@@ -1,8 +1,8 @@
 [package]
 name = "qqmusic-dl"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "QQ音乐下载器：CLI / TUI / WebUI，匿名镜像 / 票据桥 / 扫码登录"
+description = "QQ音乐 / 网易云音乐下载器：CLI / TUI / WebUI，账号直链 / 匿名镜像 / 票据桥 / 黑胶 VIP"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/Hotsteel2901/qm-dl-RS"
 

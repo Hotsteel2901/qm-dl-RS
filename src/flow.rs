@@ -153,9 +153,11 @@ pub fn execute(
     }
 
     let mut last_downloaded = 0u64;
+    // 下载请求的 Referer 由平台决定：QQ 音乐沿用改造前的 https://y.qq.com/。
     let result = download::download_with(
         client.client(),
         &stream.url,
+        "https://y.qq.com/",
         &path,
         stream.quality,
         expected,
@@ -393,10 +395,16 @@ fn resolve_stream(
             StreamLookup::Unavailable { result } => {
                 last_result = result;
                 if q == req.quality {
-                    warn(
-                        on_event,
-                        format!("{} 被接口拒绝（result={}）", q.label(), result),
-                    );
+                    match crate::api::session_error_hint(result) {
+                        Some(hint) => warn(
+                            on_event,
+                            format!("{} 被接口拒绝（result={result}）：{hint}", q.label()),
+                        ),
+                        None => warn(
+                            on_event,
+                            format!("{} 被接口拒绝（result={}）", q.label(), result),
+                        ),
+                    }
                 }
             }
         }

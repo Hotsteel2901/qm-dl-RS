@@ -354,20 +354,88 @@ impl QqClient {
         quality: Quality,
         preview: bool,
     ) -> Result<StreamLookup> {
+        // 网页登录（qm_keyst / qqmusic_key）用 yqq 公参；App 扫码登录（musickey）
+        // 必须用 Android 公参 + authst 查询参数。Cookie 里带 App 票据时先按 App 风格
+        // 签一次，失败再回落网页风格；反之亦然。这样两种登录方式都能真正签出直链。
+        let app = app_login_credentials(&self.auth);
+        let first = match &app {
+            Some((uin, musickey)) => {
+                self.lookup_with_style(song, filename, quality, preview, Some((uin, musickey)))?
+            }
+            None => self.lookup_with_style(song, filename, quality, preview, None)?,
+        };
+        if let StreamLookup::Found(stream) = first {
+            return Ok(StreamLookup::Found(stream));
+        }
+        let second = match &app {
+            Some(_) => self.lookup_with_style(song, filename, quality, preview, None)?,
+            None => return Ok(first),
+        };
+        if let StreamLookup::Found(stream) = second {
+            return Ok(StreamLookup::Found(stream));
+        }
+        // 两种风格都失败：优先报网页风格的返回码（vkey 接口的主语义）。
+        Ok(second)
+    }
+
+    /// 按指定登录风格请求 vkey。app=None 走网页 yqq 公参；app=Some 走 App 公参 + authst。
+    fn lookup_with_style(
+        &self,
+        song: &Song,
+        filename: &str,
+        quality: Quality,
+        preview: bool,
+        app: Option<(&str, &str)>,
+    ) -> Result<StreamLookup> {
+        let (uin, url, comm, cookie_header) = match app {
+            None => (
+                self.auth.uin.clone(),
+                MUSICU_URL.to_string(),
+                json!({
+                    "cv": 4747474,
+                    "ct": 24,
+                    "format": "json",
+                    "inCharset": "utf-8",
+                    "outCharset": "utf-8",
+                    "notice": 0,
+                    "platform": "yqq.json",
+                    "needNewCode": 1,
+                    "uin": self.auth.uin,
+                    "g_tk_new_20200303": self.auth.g_tk,
+                    "g_tk": self.auth.g_tk
+                }),
+                if self.auth.logged_in && !self.auth.cookie.is_empty() {
+                    Some(self.auth.cookie.clone())
+                } else {
+                    None
+                },
+            ),
+            Some((uin, musickey)) => (
+                uin.to_string(),
+                format!(
+                    "{MUSICU_URL}?format=json&authst={}",
+                    crate::util::url_encode(musickey)
+                ),
+                json!({
+                    "cv": 13020508,
+                    "ct": 11,
+                    "format": "json",
+                    "inCharset": "utf-8",
+                    "outCharset": "utf-8",
+                    "notice": 0,
+                    "platform": "yqq.json",
+                    "needNewCode": 1,
+                    "uin": uin,
+                    "g_tk": 0,
+                    "g_tk_new_20200303": 0,
+                    "tmeAppID": "qqmusic",
+                    "tmeLoginType": 6
+                }),
+                Some(format!("qqmusic_key={musickey}; qqmusic_uin={uin}")),
+            ),
+        };
         let body = json!({
-            "comm": {
-                "cv": 4747474,
-                "ct": 24,
-                "format": "json",
-                "inCharset": "utf-8",
-                "outCharset": "utf-8",
-                "notice": 0,
-                "platform": "yqq.json",
-                "needNewCode": 1,
-                "uin": self.auth.uin,
-                "g_tk_new_20200303": self.auth.g_tk,
-                "g_tk": self.auth.g_tk
-            },
+            "comm": comm,
             "req_0": {
                 "module": "vkey.GetVkeyServer",
                 "method": "CgiGetVkey",
@@ -375,7 +443,7 @@ impl QqClient {
                     "guid": self.guid,
                     "songmid": [song.mid],
                     "songtype": [0],
-                    "uin": self.auth.uin,
+                    "uin": uin,
                     "loginflag": 1,
                     "platform": "20",
                     "filename": [filename]
@@ -385,12 +453,11 @@ impl QqClient {
 
         let mut req = self
             .http
-            .post(MUSICU_URL)
+            .post(&url)
             .header("Referer", "https://y.qq.com/")
             .header("Origin", "https://y.qq.com");
-        // 只有确认是有效登录态时才带 Cookie；残缺 Cookie 不应影响匿名访问。
-        if self.auth.logged_in && !self.auth.cookie.is_empty() {
-            req = req.header("Cookie", &self.auth.cookie);
+        if let Some(cookie) = cookie_header {
+            req = req.header("Cookie", cookie);
         }
         let resp = req.json(&body).send().context("获取播放地址失败")?;
         let status = resp.status();
@@ -437,6 +504,40 @@ impl QqClient {
             quality,
             preview,
         }))
+    }
+}
+
+/// 从 Cookie 串里取指定键的值。
+fn cookie_value<'a>(cookie: &'a str, key: &str) -> Option<&'a str> {
+    cookie.split(';').find_map(|part| {
+        let (name, value) = part.split_once('=')?;
+        (name.trim() == key && !value.trim().is_empty()).then(|| value.trim())
+    })
+}
+
+/// App 扫码登录（login qqmusic）会在 Cookie 里留 musickey / musicid；
+/// 网页 QQ / 微信扫码登录只有 qm_keyst / p_skey。后者不适用 App 请求风格。
+fn app_login_credentials(auth: &Auth) -> Option<(String, String)> {
+    let musickey = cookie_value(&auth.cookie, "musickey")?.to_string();
+    let uin = cookie_value(&auth.cookie, "musicid")
+        .or_else(|| cookie_value(&auth.cookie, "str_musicid"))
+        .or_else(|| cookie_value(&auth.cookie, "qqmusic_uin"))
+        .unwrap_or(auth.uin.as_str())
+        .trim_start_matches('o')
+        .to_string();
+    if uin.is_empty() || uin == "0" {
+        return None;
+    }
+    Some((uin, musickey))
+}
+
+/// 给「登录态疑似失效」的 vkey 返回码配一句可操作提示。
+pub fn session_error_hint(result: i64) -> Option<&'static str> {
+    match result {
+        104009 => Some("QQ 登录票据已失效（104009 invalidq）：执行 qqmusic-dl auth 校验，必要时重新 login qqmusic / login qq"),
+        104003 => Some("账号没有该曲目/音质的权限（104003）：可能不是会员、会员权益过期，或登录票据已失效；先 qqmusic-dl auth 校验，必要时重新 login"),
+        1000 => Some("QQ 判定登录态异常（1000）：请重新执行 login qqmusic / login qq"),
+        _ => None,
     }
 }
 
