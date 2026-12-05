@@ -452,25 +452,27 @@ fn run() -> Result<()> {
             out,
             quality,
             bridge,
-        } => {
-            if cli.source.prefers_netease() {
-                bail!("TUI 目前只支持 QQ 音乐曲库；网易云请用 CLI：qqmusic-dl --source netease search / download");
-            }
-            tui::run(tui::Options {
-                out,
-                quality,
-                mirror: cli.mirror,
-                verify: !cli.no_verify,
-                metadata: !cli.no_metadata,
-                lyrics: !cli.no_lyrics,
-                bridge,
-                proxy: cli.proxy,
-                insecure: cli.insecure,
-                anon: cli.anon,
-                cookie: cli.cookie,
-                cookie_file: cli.cookie_file,
-            })
-        }
+        } => tui::run(tui::Options {
+            out,
+            quality,
+            mirror: cli.mirror,
+            source: if cli.source.prefers_netease() {
+                "netease".to_string()
+            } else {
+                "qq".to_string()
+            },
+            verify: !cli.no_verify,
+            metadata: !cli.no_metadata,
+            lyrics: !cli.no_lyrics,
+            bridge,
+            proxy: cli.proxy,
+            insecure: cli.insecure,
+            anon: cli.anon,
+            cookie: cli.cookie,
+            cookie_file: cli.cookie_file,
+            netease_cookie: cli.netease_cookie,
+            netease_cookie_file: cli.netease_cookie_file,
+        }),
 
         CliCommand::Web {
             port,
@@ -479,28 +481,30 @@ fn run() -> Result<()> {
             quality,
             open,
             bridge,
-        } => {
-            if cli.source.prefers_netease() {
-                bail!("WebUI 目前只支持 QQ 音乐曲库；网易云请用 CLI：qqmusic-dl --source netease search / download");
-            }
-            web::serve(web::Options {
-                port,
-                bind,
-                out,
-                quality,
-                open,
-                bridge,
-                mirror: cli.mirror,
-                verify: !cli.no_verify,
-                metadata: !cli.no_metadata,
-                lyrics: !cli.no_lyrics,
-                proxy: cli.proxy,
-                insecure: cli.insecure,
-                anon: cli.anon,
-                cookie: cli.cookie,
-                cookie_file: cli.cookie_file,
-            })
-        }
+        } => web::serve(web::Options {
+            port,
+            bind,
+            out,
+            quality,
+            open,
+            bridge,
+            mirror: cli.mirror,
+            source: if cli.source.prefers_netease() {
+                "netease".to_string()
+            } else {
+                "qq".to_string()
+            },
+            verify: !cli.no_verify,
+            metadata: !cli.no_metadata,
+            lyrics: !cli.no_lyrics,
+            proxy: cli.proxy,
+            insecure: cli.insecure,
+            anon: cli.anon,
+            cookie: cli.cookie,
+            cookie_file: cli.cookie_file,
+            netease_cookie: cli.netease_cookie,
+            netease_cookie_file: cli.netease_cookie_file,
+        }),
 
         CliCommand::Download {
             songs,

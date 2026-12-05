@@ -10,6 +10,7 @@
 
 use anyhow::{bail, Context, Result};
 use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::client::{Client, NeteaseAuth};
@@ -20,6 +21,96 @@ pub struct LoginOptions {
     pub insecure: bool,
 }
 
+fn qr_cache_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache")
+        });
+    base.join("qqmusic-dl").join("qr-netease.png")
+}
+
+/// 开始新一轮登录前清掉旧二维码，避免 WebUI 先展示上一轮的码。
+pub fn clear_qr() {
+    let _ = std::fs::remove_file(qr_cache_path());
+}
+
+/// 取最近一次网易云扫码登录写下的二维码 PNG（WebUI / Android 轮询展示用）。
+pub fn qr_image() -> Option<(Vec<u8>, &'static str, u128)> {
+    let path = qr_cache_path();
+    let meta = std::fs::metadata(&path).ok()?;
+    if meta.len() == 0 {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    if !bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return None;
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    Some((bytes, "image/png", mtime))
+}
+
+/// 将二维码内容编码为高对比度 PNG 写入缓存（原子替换，供 WebUI 与移动客户端读取）。
+fn save_qr_png(content: &str) -> Result<PathBuf> {
+    let code = qrcode::QrCode::with_error_correction_level(content.as_bytes(), qrcode::EcLevel::M)
+        .context("二维码内容无法编码")?;
+    let modules = code.width();
+    let colors = code.to_colors();
+    let quiet = 4usize;
+    let scale = 8usize;
+    let total_modules = modules + quiet * 2;
+    let img_size = (total_modules * scale) as u32;
+    let mut img = image::GrayImage::from_pixel(img_size, img_size, image::Luma([255u8]));
+
+    for y in 0..modules {
+        for x in 0..modules {
+            if colors[y * modules + x] == qrcode::Color::Dark {
+                let px0 = ((x + quiet) * scale) as u32;
+                let py0 = ((y + quiet) * scale) as u32;
+                for dy in 0..scale as u32 {
+                    for dx in 0..scale as u32 {
+                        img.put_pixel(px0 + dx, py0 + dy, image::Luma([0u8]));
+                    }
+                }
+            }
+        }
+    }
+
+    let path = qr_cache_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("创建二维码缓存目录失败: {}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!("png.{}.tmp", std::process::id()));
+    let result = (|| -> Result<()> {
+        let mut buf = Vec::new();
+        let dyn_img = image::DynamicImage::ImageLuma8(img);
+        dyn_img
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .context("编码网易云二维码 PNG 失败")?;
+        std::fs::write(&tmp, &buf)
+            .with_context(|| format!("写入临时二维码失败: {}", tmp.display()))?;
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+        std::fs::rename(&tmp, &path)
+            .with_context(|| format!("替换二维码缓存失败: {}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result?;
+    Ok(path)
+}
+
 /// 执行扫码登录，成功后返回新登录态（不落盘，由调用方决定写哪里）。
 pub fn login(opts: &LoginOptions) -> Result<NeteaseAuth> {
     let anonymous = NeteaseAuth::anonymous();
@@ -27,6 +118,7 @@ pub fn login(opts: &LoginOptions) -> Result<NeteaseAuth> {
 
     let key = client.qr_unikey().context("获取网易云登录二维码失败")?;
     let content = format!("https://music.163.com/login?codekey={key}");
+    let _ = save_qr_png(&content);
     show_qr(&content)?;
 
     let started = Instant::now();
@@ -61,6 +153,7 @@ pub fn login(opts: &LoginOptions) -> Result<NeteaseAuth> {
                 if !auth.logged_in() {
                     bail!("登录响应里没有 MUSIC_U，无法作为登录态使用");
                 }
+                clear_qr();
                 return Ok(auth);
             }
             other => {
@@ -140,7 +233,6 @@ fn render_qr(content: &str) -> Result<String> {
     Ok(out)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,5 +249,15 @@ mod tests {
         let first = art.lines().next().unwrap();
         // 左侧有两个空格的静默区 + 至少一个模块位置。
         assert!(first.starts_with("   "));
+    }
+
+    #[test]
+    fn saves_and_reads_png_qr() {
+        let path = save_qr_png("https://music.163.com/login?codekey=test-png").unwrap();
+        assert!(path.exists());
+        let (bytes, mime, _) = qr_image().expect("qr_image should return png");
+        assert_eq!(mime, "image/png");
+        assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+        clear_qr();
     }
 }

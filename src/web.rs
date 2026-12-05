@@ -28,9 +28,10 @@ use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use crate::api::{QqClient, Quality, Song};
-use crate::auth::Auth;
+use crate::auth::{Auth, SessionStatus};
 use crate::flow::{self, FlowEvent, Level};
 use crate::login::{self, LoginKind};
+use crate::netease::{self, Client as NeteaseClient, NeteaseAuth, Song as NeteaseSong};
 use crate::util;
 
 const INDEX_HTML: &str = include_str!("web/index.html");
@@ -46,6 +47,7 @@ pub struct Options {
     pub open: bool,
     pub bridge: Option<String>,
     pub mirror: String,
+    pub source: String,
     pub verify: bool,
     pub metadata: bool,
     pub lyrics: bool,
@@ -54,6 +56,77 @@ pub struct Options {
     pub anon: bool,
     pub cookie: Option<String>,
     pub cookie_file: Option<PathBuf>,
+    pub netease_cookie: Option<String>,
+    pub netease_cookie_file: Option<PathBuf>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum WebLoginKind {
+    Qq,
+    Wx,
+    QqMusic,
+    Netease,
+}
+
+impl WebLoginKind {
+    fn slug(self) -> &'static str {
+        match self {
+            WebLoginKind::Qq => "qq",
+            WebLoginKind::Wx => "wx",
+            WebLoginKind::QqMusic => "qqmusic",
+            WebLoginKind::Netease => "netease",
+        }
+    }
+
+    fn clear_qr(self) {
+        match self {
+            WebLoginKind::Qq => login::clear_qr(LoginKind::Qq),
+            WebLoginKind::Wx => login::clear_qr(LoginKind::Wx),
+            WebLoginKind::QqMusic => login::clear_qr(LoginKind::QqMusic),
+            WebLoginKind::Netease => netease::login::clear_qr(),
+        }
+    }
+
+    fn qr_image(self) -> Option<(Vec<u8>, &'static str, u128)> {
+        match self {
+            WebLoginKind::Qq => login::qr_image(LoginKind::Qq),
+            WebLoginKind::Wx => login::qr_image(LoginKind::Wx),
+            WebLoginKind::QqMusic => login::qr_image(LoginKind::QqMusic),
+            WebLoginKind::Netease => netease::login::qr_image(),
+        }
+    }
+
+    fn is_netease(self) -> bool {
+        matches!(self, WebLoginKind::Netease)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct CachedQqVerify {
+    status: String,
+    nick: String,
+    vip_type: i64,
+    vip_label: String,
+    #[allow(dead_code)]
+    uin: String,
+    code: Option<i64>,
+    message: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CachedNeteaseVerify {
+    status: String,
+    uid: u64,
+    nickname: String,
+    vip_type: i64,
+    vip_label: String,
+    message: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct VerifyCache {
+    qq: Option<CachedQqVerify>,
+    netease: Option<CachedNeteaseVerify>,
 }
 
 // ==================== 任务模型 ====================
@@ -63,6 +136,7 @@ struct RuntimeConfig {
     out: PathBuf,
     quality: Quality,
     mirror: String,
+    source: String,
     verify: bool,
     metadata: bool,
     lyrics: bool,
@@ -70,8 +144,10 @@ struct RuntimeConfig {
 }
 
 struct JobSpec {
+    platform: String,
     mid: String,
     album_mid: String,
+    cover_url: Option<String>,
     quality: Quality,
     preview: bool,
     no_preview: bool,
@@ -84,9 +160,11 @@ struct JobSpec {
 }
 
 struct JobState {
+    platform: String,
     name: String,
     artist: String,
     album_mid: String,
+    cover_url: Option<String>,
     status: &'static str,
     stage: String,
     quality: Quality,
@@ -122,11 +200,12 @@ struct State {
     queue: Mutex<Sender<u64>>,
     login: Arc<Mutex<LoginState>>,
     cover_cache: Mutex<HashMap<String, (Vec<u8>, &'static str)>>,
+    verify_cache: Arc<Mutex<VerifyCache>>,
 }
 
 #[derive(Default)]
 struct LoginState {
-    kind: Option<LoginKind>,
+    kind: Option<WebLoginKind>,
     running: bool,
     canceled: bool,
     success: bool,
@@ -146,10 +225,12 @@ pub fn serve(options: Options) -> Result<()> {
     let server = Server::http(&addr).map_err(|e| anyhow::anyhow!("监听 {addr} 失败: {e}"))?;
 
     let (tx, rx) = mpsc::channel::<u64>();
+    let normalized_source = normalize_platform(&options.source).to_string();
     let runtime = RuntimeConfig {
         out: options.out.clone(),
         quality: options.quality,
         mirror: options.mirror.clone(),
+        source: normalized_source,
         verify: options.verify,
         metadata: options.metadata,
         lyrics: options.lyrics,
@@ -163,6 +244,7 @@ pub fn serve(options: Options) -> Result<()> {
         queue: Mutex::new(tx),
         login: Arc::new(Mutex::new(LoginState::default())),
         cover_cache: Mutex::new(HashMap::new()),
+        verify_cache: Arc::new(Mutex::new(VerifyCache::default())),
     });
     spawn_worker(state.clone(), rx);
 
@@ -257,11 +339,38 @@ fn print_startup(state: &State) {
     println!("  {}", crate::ui::dim("按 Ctrl+C 停止服务。"));
 }
 
+fn normalize_platform(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "netease" | "163" | "wy" | "wangyi" | "ncm" => "netease",
+        _ => "qq",
+    }
+}
+
+fn qq_vip_label(vip_type: i64) -> &'static str {
+    match vip_type {
+        2 => "豪华绿钻",
+        1 => "绿钻",
+        0 => "非会员",
+        _ => "会员",
+    }
+}
+
 fn load_auth(options: &Options) -> Result<Auth> {
     if options.anon {
         Ok(Auth::anonymous())
     } else {
         Auth::load(options.cookie.as_deref(), options.cookie_file.as_deref())
+    }
+}
+
+fn load_netease_auth(options: &Options) -> Result<NeteaseAuth> {
+    if options.anon {
+        Ok(NeteaseAuth::anonymous())
+    } else {
+        NeteaseAuth::load(
+            options.netease_cookie.as_deref(),
+            options.netease_cookie_file.as_deref(),
+        )
     }
 }
 
@@ -306,32 +415,6 @@ fn run_job(state: &State, job: &Arc<Job>) {
     }
 
     let outcome = (|| -> Result<flow::Outcome> {
-        let auth = load_auth(&state.options)?;
-        let client = QqClient::new(auth, state.options.proxy.as_deref(), state.options.insecure)?;
-        let song = client.detail(&job.spec.mid)?;
-        {
-            let mut st = job.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.name = song.name.clone();
-            st.artist = song.artist_str();
-            if !song.album_mid.is_empty() {
-                st.album_mid = song.album_mid.clone();
-            }
-            st.stage = "解析下载地址…".to_string();
-        }
-
-        let request = flow::Request {
-            quality: job.spec.quality,
-            out: job.spec.out.clone(),
-            dry_run: false,
-            preview_only: job.spec.preview,
-            no_preview: job.spec.no_preview,
-            mirror: job.spec.mirror.clone(),
-            bridge: job.spec.bridge.clone(),
-            verify: job.spec.verify,
-            metadata: job.spec.metadata,
-            lyrics: job.spec.lyrics,
-            cancel: Some(job.cancel.clone()),
-        };
         let mut meter = flow::SpeedMeter::new();
         let mut on_event = |event: FlowEvent| {
             let mut st = job.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -367,8 +450,6 @@ fn run_job(state: &State, job: &Arc<Job>) {
                 FlowEvent::Progress { downloaded, total } => {
                     st.status = "downloading";
                     st.downloaded = downloaded;
-                    // total=0 表示服务端没给 Content-Length，保留 Resolved
-                    // 阶段的 expected_size，避免进度条从已知总长退回不确定态。
                     if total > 0 {
                         st.total = total;
                     }
@@ -414,7 +495,60 @@ fn run_job(state: &State, job: &Arc<Job>) {
                 }
             }
         };
-        flow::execute(&client, &song, &request, &mut on_event)
+
+        if job.spec.platform == "netease" {
+            let song_id = netease::parse_song_id(&job.spec.mid)
+                .ok_or_else(|| anyhow::anyhow!("非法网易云歌曲 ID: {}", job.spec.mid))?;
+            let auth = load_netease_auth(&state.options)?;
+            let client = NeteaseClient::new(auth, state.options.proxy.as_deref(), state.options.insecure)?;
+            let song = client.detail(song_id)?;
+            {
+                let mut st = job.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.name = song.name.clone();
+                st.artist = song.artist_str();
+                if let Some(cover) = song.cover_url_sized(300) {
+                    st.cover_url = Some(cover);
+                }
+                st.stage = "解析网易云下载地址…".to_string();
+            }
+            let request = netease::flow::Request {
+                quality: job.spec.quality,
+                out: job.spec.out.clone(),
+                dry_run: false,
+                verify: job.spec.verify,
+                metadata: job.spec.metadata,
+                lyrics: job.spec.lyrics,
+                cancel: Some(job.cancel.clone()),
+            };
+            netease::flow::execute(&client, &song, &request, &mut on_event)
+        } else {
+            let auth = load_auth(&state.options)?;
+            let client = QqClient::new(auth, state.options.proxy.as_deref(), state.options.insecure)?;
+            let song = client.detail(&job.spec.mid)?;
+            {
+                let mut st = job.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.name = song.name.clone();
+                st.artist = song.artist_str();
+                if !song.album_mid.is_empty() {
+                    st.album_mid = song.album_mid.clone();
+                }
+                st.stage = "解析下载地址…".to_string();
+            }
+            let request = flow::Request {
+                quality: job.spec.quality,
+                out: job.spec.out.clone(),
+                dry_run: false,
+                preview_only: job.spec.preview,
+                no_preview: job.spec.no_preview,
+                mirror: job.spec.mirror.clone(),
+                bridge: job.spec.bridge.clone(),
+                verify: job.spec.verify,
+                metadata: job.spec.metadata,
+                lyrics: job.spec.lyrics,
+                cancel: Some(job.cancel.clone()),
+            };
+            flow::execute(&client, &song, &request, &mut on_event)
+        }
     })();
 
     match outcome {
@@ -531,7 +665,7 @@ fn handle(state: Arc<State>, mut request: Request) {
                     header("Referrer-Policy", "no-referrer"),
                     header(
                         "Content-Security-Policy",
-                        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; media-src 'self' http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+                        "default-src 'self'; img-src 'self' data: https: http:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; media-src 'self' http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
                     ),
                 ],
             );
@@ -582,13 +716,26 @@ fn handle(state: Arc<State>, mut request: Request) {
                 serve_remote_lyric(request, &state, mid, &query);
             } else {
                 let mid = &path["/api/song/".len()..];
-                let value = song_detail_json(&state, mid);
+                let value = song_detail_json(&state, mid, &query);
                 let status = if value.get("ok").and_then(Value::as_bool) == Some(true) {
                     200
                 } else {
                     400
                 };
                 respond_json(request, status, value);
+            }
+        }
+        (Method::Post, "/api/lyric/save") => {
+            let body = match read_json(&mut request) {
+                Ok(body) => body,
+                Err(e) => {
+                    respond_error(request, 400, format!("{e:#}"));
+                    return;
+                }
+            };
+            match save_remote_lyric_to_library(&state, &body) {
+                Ok(value) => respond_json(request, 200, value),
+                Err(e) => respond_error(request, 400, format!("{e:#}")),
             }
         }
         (Method::Get, path) if path.starts_with("/api/lyric/") => {
@@ -663,11 +810,27 @@ fn handle(state: Arc<State>, mut request: Request) {
             }
         }
         (Method::Post, "/api/auth/logout") => {
-            if let Err(e) = read_json(&mut request) {
-                respond_error(request, 400, format!("{e:#}"));
-                return;
+            let body = match read_json(&mut request) {
+                Ok(body) => body,
+                Err(e) => {
+                    respond_error(request, 400, format!("{e:#}"));
+                    return;
+                }
+            };
+            match logout_auth(&state, &body) {
+                Ok(value) => respond_json(request, 200, value),
+                Err(e) => respond_error(request, 400, format!("{e:#}")),
             }
-            match logout_auth(&state) {
+        }
+        (Method::Post, "/api/auth/verify") => {
+            let body = match read_json(&mut request) {
+                Ok(body) => body,
+                Err(e) => {
+                    respond_error(request, 400, format!("{e:#}"));
+                    return;
+                }
+            };
+            match verify_auth_online(&state, &body) {
                 Ok(value) => respond_json(request, 200, value),
                 Err(e) => respond_error(request, 400, format!("{e:#}")),
             }
@@ -710,7 +873,7 @@ fn handle(state: Arc<State>, mut request: Request) {
                 .and_then(Value::as_str)
                 .and_then(parse_login_kind);
             let Some(kind) = kind else {
-                respond_error(request, 400, "kind 必须是 qqmusic / wx / qq");
+                respond_error(request, 400, "kind 必须是 qqmusic / wx / qq / netease");
                 return;
             };
             match start_login(&state, kind) {
@@ -875,21 +1038,200 @@ fn current_config(state: &State) -> RuntimeConfig {
         .clone()
 }
 
-fn auth_status_json(options: &Options) -> Value {
-    match load_auth(options) {
-        Ok(auth) => json!({
-            "logged_in": auth.logged_in,
-            "uin": if auth.logged_in { util::mask(&auth.uin) } else { String::new() },
-            "source": auth.source,
-            "error": Value::Null,
-        }),
+fn auth_status_json(state: &State) -> Value {
+    let cached = state
+        .verify_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .qq
+        .clone();
+    match load_auth(&state.options) {
+        Ok(auth) => {
+            let verify_status = if !auth.logged_in {
+                "anonymous"
+            } else if let Some(ref c) = cached {
+                c.status.as_str()
+            } else {
+                "unverified"
+            };
+            json!({
+                "logged_in": auth.logged_in,
+                "uin": if auth.logged_in { util::mask(&auth.uin) } else { String::new() },
+                "source": auth.source,
+                "login_type": auth.login_type,
+                "verify_status": verify_status,
+                "nick": cached.as_ref().map(|c| c.nick.as_str()).unwrap_or(""),
+                "vip_type": cached.as_ref().map(|c| c.vip_type).unwrap_or(0),
+                "vip_label": cached.as_ref().map(|c| c.vip_label.as_str()).unwrap_or(""),
+                "verify_code": cached.as_ref().and_then(|c| c.code),
+                "verify_message": cached.as_ref().map(|c| c.message.as_str()).unwrap_or(""),
+                "error": Value::Null,
+            })
+        }
         Err(e) => json!({
             "logged_in": false,
             "uin": "",
             "source": "读取 Cookie 失败",
+            "verify_status": "error",
+            "nick": "",
+            "vip_type": 0,
+            "vip_label": "",
+            "verify_message": format!("{e:#}"),
             "error": format!("{e:#}"),
         }),
     }
+}
+
+fn netease_auth_status_json(state: &State) -> Value {
+    let cached = state
+        .verify_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .netease
+        .clone();
+    match load_netease_auth(&state.options) {
+        Ok(auth) => {
+            let logged = auth.logged_in();
+            let verify_status = if !logged {
+                "anonymous"
+            } else if let Some(ref c) = cached {
+                c.status.as_str()
+            } else {
+                "unverified"
+            };
+            json!({
+                "logged_in": logged,
+                "source": auth.source,
+                "verify_status": verify_status,
+                "uid": cached.as_ref().map(|c| c.uid).unwrap_or(0),
+                "nickname": cached.as_ref().map(|c| c.nickname.as_str()).unwrap_or(""),
+                "vip_type": cached.as_ref().map(|c| c.vip_type).unwrap_or(0),
+                "vip_label": cached.as_ref().map(|c| c.vip_label.as_str()).unwrap_or(""),
+                "verify_message": cached.as_ref().map(|c| c.message.as_str()).unwrap_or(""),
+                "error": Value::Null,
+            })
+        }
+        Err(e) => json!({
+            "logged_in": false,
+            "source": "读取网易云 Cookie 失败",
+            "verify_status": "error",
+            "uid": 0,
+            "nickname": "",
+            "vip_type": 0,
+            "vip_label": "",
+            "verify_message": format!("{e:#}"),
+            "error": format!("{e:#}"),
+        }),
+    }
+}
+
+fn verify_auth_online(state: &State, body: &Value) -> Result<Value> {
+    let target = body
+        .get("platform")
+        .or_else(|| body.get("source"))
+        .and_then(Value::as_str)
+        .unwrap_or("all")
+        .trim()
+        .to_ascii_lowercase();
+    let check_qq = target == "all" || target == "qq" || target == "qqmusic";
+    let check_ne = target == "all" || target == "netease" || target == "163" || target == "wy";
+
+    if check_qq {
+        let auth = load_auth(&state.options)?;
+        let entry = if !auth.logged_in {
+            CachedQqVerify {
+                status: "anonymous".to_string(),
+                message: "未登录（匿名模式）".to_string(),
+                ..CachedQqVerify::default()
+            }
+        } else {
+            match auth.verify(state.options.proxy.as_deref(), state.options.insecure) {
+                Ok(SessionStatus::Valid {
+                    nick,
+                    vip_type,
+                    uin,
+                }) => CachedQqVerify {
+                    status: "valid".to_string(),
+                    nick,
+                    vip_type,
+                    vip_label: qq_vip_label(vip_type).to_string(),
+                    uin: util::mask(&uin),
+                    code: None,
+                    message: "登录态在线校验通过".to_string(),
+                },
+                Ok(SessionStatus::Invalid { code, msg }) => CachedQqVerify {
+                    status: "invalid".to_string(),
+                    code: Some(code),
+                    message: if msg.is_empty() {
+                        format!("票据已失效（code={code}），请重新扫码登录")
+                    } else {
+                        format!("票据已失效（code={code}，{msg}），请重新扫码登录")
+                    },
+                    ..CachedQqVerify::default()
+                },
+                Ok(SessionStatus::Anonymous) => CachedQqVerify {
+                    status: "anonymous".to_string(),
+                    message: "未登录（匿名模式）".to_string(),
+                    ..CachedQqVerify::default()
+                },
+                Err(e) => CachedQqVerify {
+                    status: "error".to_string(),
+                    message: format!("在线校验失败：{e:#}"),
+                    ..CachedQqVerify::default()
+                },
+            }
+        };
+        state
+            .verify_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .qq = Some(entry);
+    }
+
+    if check_ne {
+        let ne_auth = load_netease_auth(&state.options)?;
+        let entry = if !ne_auth.logged_in() {
+            CachedNeteaseVerify {
+                status: "anonymous".to_string(),
+                message: "未登录（匿名模式）".to_string(),
+                ..CachedNeteaseVerify::default()
+            }
+        } else {
+            let client =
+                NeteaseClient::new(ne_auth, state.options.proxy.as_deref(), state.options.insecure)?;
+            match client.account() {
+                Ok(acc) if acc.logged_in => CachedNeteaseVerify {
+                    status: "valid".to_string(),
+                    uid: acc.uid,
+                    nickname: acc.nickname.clone(),
+                    vip_type: acc.vip_type,
+                    vip_label: acc.vip_label().to_string(),
+                    message: "网易云登录态在线校验通过".to_string(),
+                },
+                Ok(_) => CachedNeteaseVerify {
+                    status: "invalid".to_string(),
+                    message: "网易云票据已失效或未生效，请重新扫码登录".to_string(),
+                    ..CachedNeteaseVerify::default()
+                },
+                Err(e) => CachedNeteaseVerify {
+                    status: "error".to_string(),
+                    message: format!("网易云在线校验失败：{e:#}"),
+                    ..CachedNeteaseVerify::default()
+                },
+            }
+        };
+        state
+            .verify_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .netease = Some(entry);
+    }
+
+    Ok(json!({
+        "ok": true,
+        "auth": auth_status_json(state),
+        "netease_auth": netease_auth_status_json(state),
+    }))
 }
 
 fn config_json(state: &State) -> Value {
@@ -897,6 +1239,7 @@ fn config_json(state: &State) -> Value {
     json!({
         "ok": true,
         "out_dir": cfg.out.display().to_string(),
+        "default_source": cfg.source,
         "default_quality": cfg.quality.slug(),
         "default_quality_label": cfg.quality.label(),
         "mirror": cfg.mirror,
@@ -921,6 +1264,13 @@ fn update_config(state: &State, body: &Value) -> Result<Value> {
         std::fs::create_dir_all(&path)
             .with_context(|| format!("创建下载目录失败: {}", path.display()))?;
         cfg.out = path;
+    }
+    if let Some(src) = body
+        .get("default_source")
+        .or_else(|| body.get("source"))
+        .and_then(Value::as_str)
+    {
+        cfg.source = normalize_platform(src).to_string();
     }
     if let Some(q) = body
         .get("default_quality")
@@ -965,6 +1315,7 @@ fn update_config(state: &State, body: &Value) -> Result<Value> {
     Ok(json!({
         "ok": true,
         "out_dir": snapshot.out.display().to_string(),
+        "default_source": snapshot.source,
         "default_quality": snapshot.quality.slug(),
         "default_quality_label": snapshot.quality.label(),
         "mirror": snapshot.mirror,
@@ -979,6 +1330,7 @@ fn health_json(state: &State) -> Value {
     let o = &state.options;
     let cfg = current_config(state);
     let login_block = login_block_reason(o);
+    let ne_login_block = netease_login_block_reason(o);
     let (total_jobs, active_jobs, done_jobs, failed_jobs) = {
         let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let mut active = 0usize;
@@ -998,13 +1350,17 @@ fn health_json(state: &State) -> Value {
     let library_count = scan_library_files(&cfg.out).len();
     json!({
         "ok": true,
-        "api_version": 2,
+        "api_version": 3,
         "version": env!("CARGO_PKG_VERSION"),
         "anon": o.anon,
         "login_available": login_block.is_none(),
         "login_blocked_reason": login_block,
-        "auth": auth_status_json(o),
+        "netease_login_available": ne_login_block.is_none(),
+        "netease_login_blocked_reason": ne_login_block,
+        "auth": auth_status_json(state),
+        "netease_auth": netease_auth_status_json(state),
         "out_dir": cfg.out.display().to_string(),
+        "default_source": cfg.source,
         "bridge": cfg.bridge,
         "default_quality": cfg.quality.slug(),
         "default_quality_label": cfg.quality.label(),
@@ -1020,6 +1376,21 @@ fn health_json(state: &State) -> Value {
             "library": library_count,
         },
     })
+}
+
+fn resolve_query_platform(state: &State, query: &HashMap<String, String>, raw_id: Option<&str>) -> &'static str {
+    if let Some(explicit) = query.get("source").or_else(|| query.get("platform")) {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+            return normalize_platform(trimmed);
+        }
+    }
+    if let Some(id) = raw_id {
+        if netease::is_netease_link(id) || netease::parse_song_id(id).is_some() {
+            return "netease";
+        }
+    }
+    normalize_platform(&current_config(state).source)
 }
 
 fn search_json(state: &State, query: &HashMap<String, String>) -> Value {
@@ -1040,6 +1411,45 @@ fn search_json(state: &State, query: &HashMap<String, String>) -> Value {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(1)
         .clamp(1, 20);
+    let platform = if netease::is_netease_link(&keyword) {
+        "netease"
+    } else if keyword.contains("y.qq.com") {
+        "qq"
+    } else {
+        query
+            .get("source")
+            .or_else(|| query.get("platform"))
+            .map(|s| normalize_platform(s))
+            .unwrap_or_else(|| normalize_platform(&current_config(state).source))
+    };
+
+    if platform == "netease" {
+        let result = (|| -> Result<Vec<NeteaseSong>> {
+            let auth = load_netease_auth(&state.options)?;
+            let client =
+                NeteaseClient::new(auth, state.options.proxy.as_deref(), state.options.insecure)?;
+            if let Some(id) = netease::parse_song_id(&keyword) {
+                return Ok(vec![client.detail(id)?]);
+            }
+            client.search_page(&keyword, limit, page)
+        })();
+        return match result {
+            Ok(songs) => {
+                let has_more = songs.len() >= limit;
+                json!({
+                    "ok": true,
+                    "source": "netease",
+                    "platform": "netease",
+                    "page": page,
+                    "limit": limit,
+                    "has_more": has_more,
+                    "songs": songs.iter().map(netease_song_json).collect::<Vec<_>>(),
+                })
+            }
+            Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
+        };
+    }
+
     let result = (|| -> Result<Vec<Song>> {
         let auth = load_auth(&state.options)?;
         let client = QqClient::new(auth, state.options.proxy.as_deref(), state.options.insecure)?;
@@ -1050,6 +1460,8 @@ fn search_json(state: &State, query: &HashMap<String, String>) -> Value {
             let has_more = songs.len() >= limit;
             json!({
                 "ok": true,
+                "source": "qq",
+                "platform": "qq",
                 "page": page,
                 "limit": limit,
                 "has_more": has_more,
@@ -1060,7 +1472,24 @@ fn search_json(state: &State, query: &HashMap<String, String>) -> Value {
     }
 }
 
-fn song_detail_json(state: &State, raw_mid: &str) -> Value {
+fn song_detail_json(state: &State, raw_mid: &str, query: &HashMap<String, String>) -> Value {
+    let platform = resolve_query_platform(state, query, Some(raw_mid));
+    if platform == "netease" {
+        let Some(id) = netease::parse_song_id(raw_mid) else {
+            return json!({"ok": false, "error": format!("非法网易云歌曲 ID: {raw_mid}")});
+        };
+        let result = (|| -> Result<NeteaseSong> {
+            let auth = load_netease_auth(&state.options)?;
+            let client =
+                NeteaseClient::new(auth, state.options.proxy.as_deref(), state.options.insecure)?;
+            client.detail(id)
+        })();
+        return match result {
+            Ok(song) => json!({"ok": true, "platform": "netease", "song": netease_song_json(&song)}),
+            Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
+        };
+    }
+
     let mid = util::parse_mid(raw_mid);
     if !valid_mid(&mid) {
         return json!({"ok": false, "error": format!("非法 songmid: {mid}")});
@@ -1071,8 +1500,33 @@ fn song_detail_json(state: &State, raw_mid: &str) -> Value {
         client.detail(&mid)
     })();
     match result {
-        Ok(song) => json!({"ok": true, "song": song_json(&song)}),
+        Ok(song) => json!({"ok": true, "platform": "qq", "song": song_json(&song)}),
         Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
+    }
+}
+
+fn fetch_remote_lyric_data(
+    state: &State,
+    platform: &str,
+    raw_id: &str,
+) -> Result<(String, Option<crate::lyric::LyricData>)> {
+    if platform == "netease" {
+        let id = netease::parse_song_id(raw_id)
+            .ok_or_else(|| anyhow::anyhow!("非法网易云歌曲 ID: {raw_id}"))?;
+        let auth = load_netease_auth(&state.options)?;
+        let client =
+            NeteaseClient::new(auth, state.options.proxy.as_deref(), state.options.insecure)?;
+        let data = client.lyric(id)?;
+        Ok((id.to_string(), data))
+    } else {
+        let mid = util::parse_mid(raw_id);
+        if !valid_mid(&mid) {
+            bail!("非法 songmid: {mid}");
+        }
+        let auth = load_auth(&state.options)?;
+        let client = QqClient::new(auth, state.options.proxy.as_deref(), state.options.insecure)?;
+        let data = crate::lyric::fetch(&client, &mid)?;
+        Ok((mid, data))
     }
 }
 
@@ -1082,26 +1536,17 @@ fn serve_remote_lyric(
     raw_mid: &str,
     query: &HashMap<String, String>,
 ) {
-    let mid = util::parse_mid(raw_mid);
-    if !valid_mid(&mid) {
-        respond_error(request, 400, format!("非法 songmid: {mid}"));
-        return;
-    }
-    let result = (|| -> Result<Option<crate::lyric::LyricData>> {
-        let auth = load_auth(&state.options)?;
-        let client = QqClient::new(auth, state.options.proxy.as_deref(), state.options.insecure)?;
-        crate::lyric::fetch(&client, &mid)
-    })();
+    let platform = resolve_query_platform(state, query, Some(raw_mid));
     let download = query.contains_key("download");
     let raw_lrc = download || query.get("format").map(String::as_str) == Some("lrc");
-    match result {
-        Ok(Some(data)) => {
+    match fetch_remote_lyric_data(state, platform, raw_mid) {
+        Ok((id, Some(data))) => {
             if raw_lrc {
                 let raw_name = query
                     .get("name")
                     .map(|s| util::sanitize(s))
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| mid.clone());
+                    .unwrap_or_else(|| id.clone());
                 let file_name = if raw_name.to_ascii_lowercase().ends_with(".lrc") {
                     raw_name
                 } else {
@@ -1109,10 +1554,14 @@ fn serve_remote_lyric(
                 };
                 respond_lrc_text(request, &data.lrc, &file_name, download);
             } else {
-                respond_json(request, 200, data.to_json(&mid));
+                let mut value = data.to_json(&id);
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("platform".to_string(), json!(platform));
+                }
+                respond_json(request, 200, value);
             }
         }
-        Ok(None) => {
+        Ok((id, None)) => {
             if raw_lrc {
                 respond_error(request, 404, "该曲目暂无可用歌词");
             } else {
@@ -1121,7 +1570,8 @@ fn serve_remote_lyric(
                     200,
                     json!({
                         "ok": true,
-                        "mid": mid,
+                        "mid": id,
+                        "platform": platform,
                         "has_lyric": false,
                         "has_trans": false,
                         "line_count": 0,
@@ -1135,6 +1585,64 @@ fn serve_remote_lyric(
         }
         Err(e) => respond_error(request, 502, format!("{e:#}")),
     }
+}
+
+fn save_remote_lyric_to_library(state: &State, body: &Value) -> Result<Value> {
+    let raw_id = body
+        .get("mid")
+        .or_else(|| body.get("id"))
+        .or_else(|| body.get("songmid"))
+        .and_then(Value::as_str)
+        .context("缺少歌曲 ID（mid / id）")?;
+    let explicit_platform = body
+        .get("source")
+        .or_else(|| body.get("platform"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let platform = if !explicit_platform.trim().is_empty() && !explicit_platform.eq_ignore_ascii_case("auto") {
+        normalize_platform(explicit_platform)
+    } else if netease::is_netease_link(raw_id) || netease::parse_song_id(raw_id).is_some() {
+        "netease"
+    } else {
+        "qq"
+    };
+
+    let (id, data) = fetch_remote_lyric_data(state, platform, raw_id)?;
+    let Some(data) = data else {
+        bail!("该曲目暂无可用歌词");
+    };
+    let cfg = current_config(state);
+    std::fs::create_dir_all(&cfg.out)
+        .with_context(|| format!("创建下载目录失败: {}", cfg.out.display()))?;
+    let raw_name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .map(util::sanitize)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| id.clone());
+    let file_name = if raw_name.to_ascii_lowercase().ends_with(".lrc") {
+        raw_name
+    } else {
+        format!("{raw_name}.lrc")
+    };
+    let target = cfg.out.join(&file_name);
+    let content = if data.lrc.ends_with('\n') {
+        data.lrc.clone()
+    } else {
+        format!("{}\n", data.lrc)
+    };
+    std::fs::write(&target, content.as_bytes())
+        .with_context(|| format!("写入歌词文件失败: {}", target.display()))?;
+    Ok(json!({
+        "ok": true,
+        "mid": id,
+        "platform": platform,
+        "file_name": file_name,
+        "path": target.display().to_string(),
+        "line_count": data.lines.len(),
+        "has_trans": data.has_trans,
+        "lyric_url": format!("/api/library/lyric?name={}", util::url_encode(&file_name)),
+    }))
 }
 
 fn serve_cover(request: Request, state: &State, album_mid: &str) {
@@ -1209,17 +1717,100 @@ fn resolve_stream_json(state: &State, body: &Value) -> Result<Value> {
     let raw_mid = body
         .get("mid")
         .or_else(|| body.get("songmid"))
+        .or_else(|| body.get("id"))
         .and_then(Value::as_str)
-        .context("缺少 mid")?;
-    let mid = util::parse_mid(raw_mid);
-    if !valid_mid(&mid) {
-        bail!("非法 songmid: {mid}");
-    }
+        .context("缺少 mid / id")?;
     let cfg = current_config(state);
     let quality = match body.get("quality").and_then(Value::as_str) {
         Some(q) => Quality::from_str_loose(q).context("quality 必须是 128 / 320 / flac")?,
         None => cfg.quality,
     };
+    let explicit_platform = body
+        .get("source")
+        .or_else(|| body.get("platform"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let platform = if !explicit_platform.trim().is_empty() && !explicit_platform.eq_ignore_ascii_case("auto") {
+        normalize_platform(explicit_platform)
+    } else if netease::is_netease_link(raw_mid) || netease::parse_song_id(raw_mid).is_some() {
+        "netease"
+    } else {
+        "qq"
+    };
+
+    if platform == "netease" {
+        let song_id = netease::parse_song_id(raw_mid)
+            .ok_or_else(|| anyhow::anyhow!("非法网易云歌曲 ID: {raw_mid}"))?;
+        let auth = load_netease_auth(&state.options)?;
+        let client =
+            NeteaseClient::new(auth, state.options.proxy.as_deref(), state.options.insecure)?;
+        let song = client.detail(song_id)?;
+        let req = netease::flow::Request {
+            quality,
+            out: cfg.out,
+            dry_run: true,
+            verify: false,
+            metadata: false,
+            lyrics: false,
+            cancel: None,
+        };
+        let mut resolved_quality = quality;
+        let mut source = String::new();
+        let mut is_preview = false;
+        let mut degraded = false;
+        let mut expected_size = 0u64;
+        let mut messages = Vec::new();
+        let outcome = netease::flow::execute(&client, &song, &req, &mut |ev| match ev {
+            FlowEvent::Message { text, .. } => messages.push(text),
+            FlowEvent::Resolved {
+                quality,
+                source: s,
+                preview,
+                degraded: d,
+                expected_size: sz,
+            } => {
+                resolved_quality = quality;
+                source = s;
+                is_preview = preview;
+                degraded = d;
+                expected_size = sz;
+            }
+            _ => {}
+        })?;
+        let (url, file_name) = match outcome {
+            flow::Outcome::DryRun { path, url } => (
+                url,
+                path.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+            ),
+            flow::Outcome::Downloaded { path, .. } => (
+                String::new(),
+                path.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+            ),
+        };
+        return Ok(json!({
+            "ok": true,
+            "platform": "netease",
+            "song": netease_song_json(&song),
+            "quality": resolved_quality.slug(),
+            "quality_label": resolved_quality.label(),
+            "source": source,
+            "preview": is_preview,
+            "degraded": degraded,
+            "expected_size": expected_size,
+            "url": url,
+            "file_name": file_name,
+            "messages": messages,
+        }));
+    }
+
+    let mid = util::parse_mid(raw_mid);
+    if !valid_mid(&mid) {
+        bail!("非法 songmid: {mid}");
+    }
     let preview_only = body
         .get("preview")
         .and_then(Value::as_bool)
@@ -1292,6 +1883,7 @@ fn resolve_stream_json(state: &State, body: &Value) -> Result<Value> {
     };
     Ok(json!({
         "ok": true,
+        "platform": "qq",
         "song": song_json(&song),
         "quality": resolved_quality.slug(),
         "quality_label": resolved_quality.label(),
@@ -1306,15 +1898,49 @@ fn resolve_stream_json(state: &State, body: &Value) -> Result<Value> {
 }
 
 fn save_auth_cookie(state: &State, body: &Value) -> Result<Value> {
-    if let Some(reason) = login_block_reason(&state.options) {
-        bail!("{reason}");
-    }
+    let platform = body
+        .get("platform")
+        .or_else(|| body.get("source"))
+        .and_then(Value::as_str)
+        .map(normalize_platform)
+        .unwrap_or("qq");
     let cookie = body
         .get("cookie")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .context("Cookie 不能为空")?;
+
+    if platform == "netease" {
+        if let Some(reason) = netease_login_block_reason(&state.options) {
+            bail!("{reason}");
+        }
+        let auth = NeteaseAuth::from_cookie(cookie, "手动导入");
+        if !auth.logged_in() {
+            bail!("网易云 Cookie 缺少 MUSIC_U 字段");
+        }
+        let path = state
+            .options
+            .netease_cookie_file
+            .clone()
+            .unwrap_or_else(netease::default_cookie_path);
+        netease::write_cookie_file(&path, &auth.cookie)?;
+        state
+            .verify_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .netease = None;
+        return Ok(json!({
+            "ok": true,
+            "platform": "netease",
+            "auth": auth_status_json(state),
+            "netease_auth": netease_auth_status_json(state),
+        }));
+    }
+
+    if let Some(reason) = login_block_reason(&state.options) {
+        bail!("{reason}");
+    }
     let auth = Auth::from_cookie(cookie, "手动导入");
     if !auth.logged_in {
         bail!("Cookie 缺少有效字段（需要 qm_keyst / qqmusic_key 以及 uin / wxuin）");
@@ -1325,13 +1951,53 @@ fn save_auth_cookie(state: &State, body: &Value) -> Result<Value> {
         .clone()
         .unwrap_or_else(crate::auth::default_cookie_path);
     crate::auth::write_cookie_file(&path, &auth.cookie)?;
+    state
+        .verify_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .qq = None;
     Ok(json!({
         "ok": true,
-        "auth": auth_status_json(&state.options),
+        "platform": "qq",
+        "auth": auth_status_json(state),
+        "netease_auth": netease_auth_status_json(state),
     }))
 }
 
-fn logout_auth(state: &State) -> Result<Value> {
+fn logout_auth(state: &State, body: &Value) -> Result<Value> {
+    let platform = body
+        .get("platform")
+        .or_else(|| body.get("source"))
+        .and_then(Value::as_str)
+        .map(normalize_platform)
+        .unwrap_or("qq");
+
+    if platform == "netease" {
+        if let Some(reason) = netease_login_block_reason(&state.options) {
+            bail!("{reason}");
+        }
+        let path = state
+            .options
+            .netease_cookie_file
+            .clone()
+            .unwrap_or_else(netease::default_cookie_path);
+        if path.exists() {
+            std::fs::remove_file(&path)
+                .with_context(|| format!("删除网易云 Cookie 文件失败: {}", path.display()))?;
+        }
+        state
+            .verify_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .netease = None;
+        return Ok(json!({
+            "ok": true,
+            "platform": "netease",
+            "auth": auth_status_json(state),
+            "netease_auth": netease_auth_status_json(state),
+        }));
+    }
+
     if let Some(reason) = login_block_reason(&state.options) {
         bail!("{reason}");
     }
@@ -1344,9 +2010,16 @@ fn logout_auth(state: &State) -> Result<Value> {
         std::fs::remove_file(&path)
             .with_context(|| format!("删除 Cookie 文件失败: {}", path.display()))?;
     }
+    state
+        .verify_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .qq = None;
     Ok(json!({
         "ok": true,
-        "auth": auth_status_json(&state.options),
+        "platform": "qq",
+        "auth": auth_status_json(state),
+        "netease_auth": netease_auth_status_json(state),
     }))
 }
 
@@ -1357,6 +2030,7 @@ fn song_json(song: &Song) -> Value {
         json!(format!("/api/cover/{}", song.album_mid))
     };
     json!({
+        "platform": "qq",
         "songmid": song.mid,
         "media_mid": song.media_mid,
         "name": song.name,
@@ -1378,14 +2052,51 @@ fn song_json(song: &Song) -> Value {
         "size_flac": song.size_flac,
         "preview_size": song.preview_size,
         "quality_flags": song.quality_flags(),
+        "fee": 0,
+        "playable": true,
+        "max_level": "",
+    })
+}
+
+fn netease_song_json(song: &NeteaseSong) -> Value {
+    let cover_300 = song.cover_url_sized(300);
+    let cover_500 = song.cover_url();
+    json!({
+        "platform": "netease",
+        "songmid": song.id.to_string(),
+        "media_mid": song.id.to_string(),
+        "name": song.name,
+        "subtitle": song.subtitle,
+        "artists": song.artists,
+        "artist": song.artist_str(),
+        "album": song.album,
+        "album_mid": song.album_id.to_string(),
+        "release_date": song.year().map(|y| format!("{y:04}")).unwrap_or_default(),
+        "year": song.year(),
+        "track_number": song.track_number,
+        "disc_number": song.disc_number,
+        "cover_url": cover_300,
+        "remote_cover_url": cover_500,
+        "duration": song.duration,
+        "duration_text": song.duration_str(),
+        "size_128": if song.has_128 { 1 } else { 0 },
+        "size_320": if song.has_320 { 1 } else { 0 },
+        "size_flac": if song.has_lossless || song.has_hires { 1 } else { 0 },
+        "preview_size": 0,
+        "quality_flags": song.quality_flags(),
+        "fee": song.fee,
+        "playable": song.playable,
+        "max_level": song.max_level,
     })
 }
 
 struct PendingJob {
+    platform: String,
     mid: String,
     name: String,
     artist: String,
     album_mid: String,
+    cover_url: Option<String>,
 }
 
 fn create_jobs(state: &State, body: &Value) -> Result<Vec<u64>> {
@@ -1434,17 +2145,35 @@ fn create_jobs(state: &State, body: &Value) -> Result<Vec<u64>> {
         bail!("一次最多提交 {MAX_BATCH} 首");
     }
 
+    let batch_platform = body
+        .get("platform")
+        .or_else(|| body.get("source"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
     let mut pending = Vec::with_capacity(songs.len());
     for item in songs {
-        let (mid, name, artist, album_mid) = match item {
-            Value::String(mid) => (util::parse_mid(mid), String::new(), String::new(), String::new()),
+        let (raw_id, item_platform, name, artist, album_mid, cover_url) = match item {
+            Value::String(s) => (
+                s.as_str(),
+                batch_platform,
+                String::new(),
+                String::new(),
+                String::new(),
+                None,
+            ),
             Value::Object(obj) => {
                 let raw_mid = obj
                     .get("mid")
                     .or_else(|| obj.get("songmid"))
+                    .or_else(|| obj.get("id"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let mid = util::parse_mid(raw_mid);
+                let item_plat = obj
+                    .get("platform")
+                    .or_else(|| obj.get("source"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(batch_platform);
                 let name = obj
                     .get("name")
                     .and_then(Value::as_str)
@@ -1468,18 +2197,44 @@ fn create_jobs(state: &State, body: &Value) -> Result<Vec<u64>> {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                (mid, name, artist, album_mid)
+                let cover_url = obj
+                    .get("cover_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                (raw_mid, item_plat, name, artist, album_mid, cover_url)
             }
             _ => bail!("songs 里的每一项必须是 songmid 字符串或对象"),
         };
-        if !valid_mid(&mid) {
-            bail!("非法 songmid: {mid}");
-        }
+
+        let platform = if !item_platform.trim().is_empty() && !item_platform.eq_ignore_ascii_case("auto") {
+            normalize_platform(item_platform)
+        } else if netease::is_netease_link(raw_id) || netease::parse_song_id(raw_id).is_some() {
+            "netease"
+        } else {
+            "qq"
+        };
+
+        let mid = if platform == "netease" {
+            let id = netease::parse_song_id(raw_id)
+                .ok_or_else(|| anyhow::anyhow!("非法网易云歌曲 ID: {raw_id}"))?;
+            id.to_string()
+        } else {
+            let m = util::parse_mid(raw_id);
+            if !valid_mid(&m) {
+                bail!("非法 songmid: {m}");
+            }
+            m
+        };
+
         pending.push(PendingJob {
+            platform: platform.to_string(),
             mid,
             name,
             artist,
             album_mid,
+            cover_url,
         });
     }
 
@@ -1488,8 +2243,10 @@ fn create_jobs(state: &State, body: &Value) -> Result<Vec<u64>> {
         let id = enqueue_job_spec(
             state,
             JobSpec {
+                platform: item.platform,
                 mid: item.mid,
                 album_mid: item.album_mid.clone(),
+                cover_url: item.cover_url,
                 quality,
                 preview,
                 no_preview,
@@ -1515,16 +2272,20 @@ fn enqueue_job_spec(state: &State, spec: JobSpec, name: String, artist: String) 
     } else {
         name
     };
+    let platform = spec.platform.clone();
     let album_mid = spec.album_mid.clone();
+    let cover_url = spec.cover_url.clone();
     let quality = spec.quality;
     let preview = spec.preview;
     let job = Arc::new(Job {
         id,
         spec,
         state: Mutex::new(JobState {
+            platform,
             name: display_name,
             artist,
             album_mid,
+            cover_url,
             status: "queued",
             stage: "等待中…".to_string(),
             quality,
@@ -1571,19 +2332,26 @@ fn retry_job(state: &State, id: u64) -> Result<u64> {
         .get(&id)
         .cloned()
         .context("任务不存在")?;
-    let (name, artist, album_mid) = {
+    let (name, artist, album_mid, cover_url) = {
         let st = job.state.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(st.status, "queued" | "resolving" | "downloading" | "verifying") {
             bail!("任务仍在运行中，无需重试");
         }
-        (st.name.clone(), st.artist.clone(), st.album_mid.clone())
+        (
+            st.name.clone(),
+            st.artist.clone(),
+            st.album_mid.clone(),
+            st.cover_url.clone(),
+        )
     };
     let cfg = current_config(state);
     enqueue_job_spec(
         state,
         JobSpec {
+            platform: job.spec.platform.clone(),
             mid: job.spec.mid.clone(),
             album_mid,
+            cover_url,
             quality: job.spec.quality,
             preview: job.spec.preview,
             no_preview: job.spec.no_preview,
@@ -1647,10 +2415,12 @@ fn job_json(job: &Job) -> Value {
         .as_ref()
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().to_string());
-    let cover_url = if st.album_mid.is_empty() {
-        Value::Null
-    } else {
+    let cover_url = if let Some(ref url) = st.cover_url {
+        json!(url)
+    } else if st.platform == "qq" && !st.album_mid.is_empty() {
         json!(format!("/api/cover/{}", st.album_mid))
+    } else {
+        Value::Null
     };
     let lyric_file_name = st
         .lyric_path
@@ -1664,6 +2434,7 @@ fn job_json(job: &Job) -> Value {
     };
     json!({
         "id": job.id,
+        "platform": st.platform,
         "mid": job.spec.mid,
         "name": st.name,
         "artist": st.artist,
@@ -2318,11 +3089,12 @@ fn parse_range(value: &str, len: u64) -> Option<(u64, u64)> {
 
 // ==================== 登录子进程 ====================
 
-fn parse_login_kind(s: &str) -> Option<LoginKind> {
+fn parse_login_kind(s: &str) -> Option<WebLoginKind> {
     match s.trim().to_ascii_lowercase().as_str() {
-        "qq" => Some(LoginKind::Qq),
-        "wx" | "wechat" => Some(LoginKind::Wx),
-        "qqmusic" | "app" | "mobile" | "client" => Some(LoginKind::QqMusic),
+        "qq" => Some(WebLoginKind::Qq),
+        "wx" | "wechat" => Some(WebLoginKind::Wx),
+        "qqmusic" | "app" | "mobile" | "client" => Some(WebLoginKind::QqMusic),
+        "netease" | "163" | "wy" | "wangyi" => Some(WebLoginKind::Netease),
         _ => None,
     }
 }
@@ -2347,10 +3119,29 @@ fn login_block_reason(options: &Options) -> Option<&'static str> {
     }
 }
 
-/// 登录子进程固定写默认 Cookie 路径；服务用 --cookie-file 启动时同步一份。
-fn copy_cookie_to(path: &Path) -> std::io::Result<()> {
-    let default = crate::auth::default_cookie_path();
-    let bytes = std::fs::read(&default)?;
+fn netease_login_block_reason(options: &Options) -> Option<&'static str> {
+    if options.anon {
+        Some("服务以 --anon 启动，登录不会生效")
+    } else if options
+        .netease_cookie
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        Some("--netease-cookie 指定的 Cookie 优先于扫码登录")
+    } else if std::env::var_os("NETEASE_COOKIE")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false)
+    {
+        Some("NETEASE_COOKIE 环境变量优先于扫码登录")
+    } else {
+        None
+    }
+}
+
+/// 登录子进程固定写默认 Cookie 路径；服务用自定义 cookie_file 启动时同步一份。
+fn copy_cookie_from_to(default: &Path, path: &Path) -> std::io::Result<()> {
+    let bytes = std::fs::read(default)?;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(".cookie-{}.tmp", std::process::id()));
@@ -2382,8 +3173,12 @@ fn fail_login_start(state: &State, message: String) {
     st.lines.push(message);
 }
 
-fn start_login(state: &State, kind: LoginKind) -> Result<()> {
-    if let Some(reason) = login_block_reason(&state.options) {
+fn start_login(state: &State, kind: WebLoginKind) -> Result<()> {
+    if kind.is_netease() {
+        if let Some(reason) = netease_login_block_reason(&state.options) {
+            bail!("{reason}");
+        }
+    } else if let Some(reason) = login_block_reason(&state.options) {
         bail!("{reason}");
     }
     {
@@ -2391,7 +3186,7 @@ fn start_login(state: &State, kind: LoginKind) -> Result<()> {
         if login.running {
             bail!("已有登录流程正在进行");
         }
-        login::clear_qr(kind);
+        kind.clear_qr();
         *login = LoginState {
             kind: Some(kind),
             running: true,
@@ -2444,7 +3239,17 @@ fn start_login(state: &State, kind: LoginKind) -> Result<()> {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let login_state = state.login.clone();
-    let cookie_file = state.options.cookie_file.clone();
+    let verify_cache = state.verify_cache.clone();
+    let cookie_file = if kind.is_netease() {
+        state.options.netease_cookie_file.clone()
+    } else {
+        state.options.cookie_file.clone()
+    };
+    let default_cookie = if kind.is_netease() {
+        netease::default_cookie_path()
+    } else {
+        crate::auth::default_cookie_path()
+    };
     let out_reader = stdout.map(|s| spawn_login_reader(s, login_state.clone()));
     let err_reader = stderr.map(|s| spawn_login_reader(s, login_state.clone()));
 
@@ -2457,9 +3262,17 @@ fn start_login(state: &State, kind: LoginKind) -> Result<()> {
             Ok(status) if status.success() => {
                 st.success = true;
                 st.lines.push("✓ 登录成功，Cookie 已写入".to_string());
+                {
+                    let mut vc = verify_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if kind.is_netease() {
+                        vc.netease = None;
+                    } else {
+                        vc.qq = None;
+                    }
+                }
                 if let Some(path) = &cookie_file {
-                    if path != &crate::auth::default_cookie_path() {
-                        match copy_cookie_to(path) {
+                    if path != &default_cookie {
+                        match copy_cookie_from_to(&default_cookie, path) {
                             Ok(()) => st
                                 .lines
                                 .push(format!("已同步 Cookie 到 {}", path.display())),
@@ -2540,7 +3353,7 @@ fn is_qr_art(line: &str) -> bool {
 
 fn login_status_json(state: &State) -> Value {
     let st = state.login.lock().unwrap_or_else(|e| e.into_inner());
-    let qr = st.kind.and_then(login::qr_image);
+    let qr = st.kind.and_then(|k| k.qr_image());
     let qr_value = match (st.kind, qr) {
         (Some(kind), Some((_, mime, mtime))) => json!({
             "url": format!("/api/login/qr?kind={}&t={}", kind.slug(), mtime),
@@ -2566,10 +3379,10 @@ fn login_status_json(state: &State) -> Value {
 fn serve_login_qr(request: Request, query: &HashMap<String, String>) {
     let kind = query.get("kind").and_then(|s| parse_login_kind(s));
     let Some(kind) = kind else {
-        respond_error(request, 400, "kind 必须是 qqmusic / wx / qq");
+        respond_error(request, 400, "kind 必须是 qqmusic / wx / qq / netease");
         return;
     };
-    match login::qr_image(kind) {
+    match kind.qr_image() {
         Some((bytes, mime, _)) => respond_bytes(
             request,
             200,
@@ -2746,11 +3559,16 @@ mod tests {
     fn login_kinds() {
         assert!(matches!(
             parse_login_kind("qqmusic"),
-            Some(LoginKind::QqMusic)
+            Some(WebLoginKind::QqMusic)
         ));
-        assert!(matches!(parse_login_kind("app"), Some(LoginKind::QqMusic)));
-        assert!(matches!(parse_login_kind("wx"), Some(LoginKind::Wx)));
-        assert!(matches!(parse_login_kind("qq"), Some(LoginKind::Qq)));
+        assert!(matches!(parse_login_kind("app"), Some(WebLoginKind::QqMusic)));
+        assert!(matches!(parse_login_kind("wx"), Some(WebLoginKind::Wx)));
+        assert!(matches!(parse_login_kind("qq"), Some(WebLoginKind::Qq)));
+        assert!(matches!(
+            parse_login_kind("netease"),
+            Some(WebLoginKind::Netease)
+        ));
+        assert!(matches!(parse_login_kind("163"), Some(WebLoginKind::Netease)));
         assert!(parse_login_kind("weibo").is_none());
     }
 

@@ -39,10 +39,11 @@ use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::api::{QqClient, Quality, Song};
-use crate::auth::Auth;
+use crate::auth::{Auth, SessionStatus};
 use crate::download::Cancelled;
 use crate::flow;
 use crate::login::{self, LoginKind, LoginOpts};
+use crate::netease::{self, Client as NeteaseClient, NeteaseAuth};
 use crate::util;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -67,13 +68,58 @@ const FG_CYAN: Color = Color::Rgb(98, 196, 234);
 const FG_FLAC: Color = Color::Rgb(196, 142, 255);
 const FG_WARN: Color = Color::Rgb(240, 185, 85);
 const FG_ERR: Color = Color::Rgb(242, 108, 108);
+const FG_NETEASE: Color = Color::Rgb(244, 108, 114);
 
 const PAGE_SIZE: usize = 25;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TuiSource {
+    Qq,
+    Netease,
+}
+
+impl TuiSource {
+    fn label(self) -> &'static str {
+        match self {
+            TuiSource::Qq => "QQ音乐",
+            TuiSource::Netease => "网易云",
+        }
+    }
+
+    fn toggle(self) -> Self {
+        match self {
+            TuiSource::Qq => TuiSource::Netease,
+            TuiSource::Netease => TuiSource::Qq,
+        }
+    }
+
+    fn from_str_loose(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "netease" | "163" | "wy" | "wangyi" => TuiSource::Netease,
+            _ => TuiSource::Qq,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum TuiLoginChoice {
+    QqMusic,
+    Wx,
+    Qq,
+    Netease,
+}
+
+#[derive(Clone, Debug)]
+struct AuthBadgeState {
+    text: String,
+    color: Color,
+}
 
 pub struct Options {
     pub out: PathBuf,
     pub quality: Quality,
     pub mirror: String,
+    pub source: String,
     pub verify: bool,
     pub metadata: bool,
     pub lyrics: bool,
@@ -83,6 +129,8 @@ pub struct Options {
     pub anon: bool,
     pub cookie: Option<String>,
     pub cookie_file: Option<PathBuf>,
+    pub netease_cookie: Option<String>,
+    pub netease_cookie_file: Option<PathBuf>,
 }
 
 impl Options {
@@ -93,6 +141,38 @@ impl Options {
             Auth::load(self.cookie.as_deref(), self.cookie_file.as_deref())
         }
     }
+
+    fn load_netease_auth(&self) -> Result<NeteaseAuth> {
+        if self.anon {
+            Ok(NeteaseAuth::anonymous())
+        } else {
+            NeteaseAuth::load(
+                self.netease_cookie.as_deref(),
+                self.netease_cookie_file.as_deref(),
+            )
+        }
+    }
+}
+
+fn netease_song_to_song(s: netease::Song) -> Song {
+    let release_date = s.year().map(|y| format!("{y:04}")).unwrap_or_default();
+    Song {
+        mid: s.id.to_string(),
+        media_mid: s.id.to_string(),
+        name: s.name,
+        subtitle: s.subtitle,
+        artists: s.artists,
+        album: s.album,
+        album_mid: s.album_id.to_string(),
+        release_date,
+        track_number: s.track_number,
+        disc_number: s.disc_number,
+        duration: s.duration,
+        size_128: if s.has_128 { 1 } else { 0 },
+        size_320: if s.has_320 { 1 } else { 0 },
+        size_flac: if s.has_lossless || s.has_hires { 1 } else { 0 },
+        preview_size: 0,
+    }
 }
 
 pub fn run(options: Options) -> Result<()> {
@@ -100,7 +180,9 @@ pub fn run(options: Options) -> Result<()> {
         bail!("TUI 需要在交互式终端中运行；脚本环境请用 CLI 子命令，或使用 `qqmusic-dl web`");
     }
     let auth = options.load_auth()?;
-    let mut app = App::new(options, auth)?;
+    let ne_auth = options.load_netease_auth()?;
+    let mut app = App::new(options, auth, ne_auth)?;
+    app.spawn_auth_verify();
 
     UI_THREAD.set(thread::current().id()).ok();
     install_panic_hook();
@@ -267,6 +349,7 @@ impl JobStatus {
 
 struct TuiJob {
     id: u64,
+    platform: TuiSource,
     mid: String,
     name: String,
     artist: String,
@@ -293,6 +376,7 @@ struct TuiJob {
 impl TuiJob {
     fn new(
         id: u64,
+        platform: TuiSource,
         song: &Song,
         quality: Quality,
         preview_only: bool,
@@ -300,6 +384,7 @@ impl TuiJob {
     ) -> Self {
         Self {
             id,
+            platform,
             mid: song.mid.clone(),
             name: song.name.clone(),
             artist: song.artist_str(),
@@ -503,6 +588,7 @@ impl TextInput {
 
 struct JobRequest {
     id: u64,
+    platform: TuiSource,
     mid: String,
     name: String,
     artist: String,
@@ -517,6 +603,8 @@ struct JobRequest {
     anon: bool,
     cookie: Option<String>,
     cookie_file: Option<PathBuf>,
+    netease_cookie: Option<String>,
+    netease_cookie_file: Option<PathBuf>,
     proxy: Option<String>,
     insecure: bool,
     out: PathBuf,
@@ -529,9 +617,18 @@ enum WorkerCommand {
 
 enum WorkerEvent {
     SearchDone {
+        source: TuiSource,
         page: usize,
         keyword: String,
         result: Result<Vec<Song>, String>,
+    },
+    AuthVerified {
+        qq_badge: AuthBadgeState,
+        netease_badge: AuthBadgeState,
+        summary: String,
+    },
+    LyricSavedManual {
+        result: Result<String, String>,
     },
     Job {
         id: u64,
@@ -625,31 +722,6 @@ fn run_job(req: JobRequest, event_tx: &Sender<WorkerEvent>) {
     });
 
     let outcome = (|| -> Result<flow::Outcome> {
-        let auth = if req.anon {
-            Auth::anonymous()
-        } else {
-            Auth::load(req.cookie.as_deref(), req.cookie_file.as_deref())?
-        };
-        let client = QqClient::new(auth, req.proxy.as_deref(), req.insecure)?;
-        let song = client.detail(&req.mid)?;
-        send(JobUpdate::SongInfo {
-            name: song.name.clone(),
-            artist: song.artist_str(),
-        });
-
-        let request = flow::Request {
-            quality: req.quality,
-            out: req.out.clone(),
-            dry_run: false,
-            preview_only: req.preview_only,
-            no_preview: req.no_preview,
-            mirror: req.mirror.clone(),
-            bridge: req.bridge.clone(),
-            verify: req.verify,
-            metadata: req.metadata,
-            lyrics: req.lyrics,
-            cancel: Some(req.cancel.clone()),
-        };
         let mut meter = flow::SpeedMeter::new();
         let mut last_progress = Instant::now();
         let mut on_event = |ev: flow::FlowEvent| match ev {
@@ -688,7 +760,64 @@ fn run_job(req: JobRequest, event_tx: &Sender<WorkerEvent>) {
                 send(JobUpdate::LyricsSaved { path, lines })
             }
         };
-        flow::execute(&client, &song, &request, &mut on_event)
+
+        match req.platform {
+            TuiSource::Netease => {
+                let song_id = netease::parse_song_id(&req.mid)
+                    .ok_or_else(|| anyhow::anyhow!("非法网易云歌曲 ID: {}", req.mid))?;
+                let auth = if req.anon {
+                    NeteaseAuth::anonymous()
+                } else {
+                    NeteaseAuth::load(
+                        req.netease_cookie.as_deref(),
+                        req.netease_cookie_file.as_deref(),
+                    )?
+                };
+                let client = NeteaseClient::new(auth, req.proxy.as_deref(), req.insecure)?;
+                let song = client.detail(song_id)?;
+                send(JobUpdate::SongInfo {
+                    name: song.name.clone(),
+                    artist: song.artist_str(),
+                });
+                let request = netease::flow::Request {
+                    quality: req.quality,
+                    out: req.out.clone(),
+                    dry_run: false,
+                    verify: req.verify,
+                    metadata: req.metadata,
+                    lyrics: req.lyrics,
+                    cancel: Some(req.cancel.clone()),
+                };
+                netease::flow::execute(&client, &song, &request, &mut on_event)
+            }
+            TuiSource::Qq => {
+                let auth = if req.anon {
+                    Auth::anonymous()
+                } else {
+                    Auth::load(req.cookie.as_deref(), req.cookie_file.as_deref())?
+                };
+                let client = QqClient::new(auth, req.proxy.as_deref(), req.insecure)?;
+                let song = client.detail(&req.mid)?;
+                send(JobUpdate::SongInfo {
+                    name: song.name.clone(),
+                    artist: song.artist_str(),
+                });
+                let request = flow::Request {
+                    quality: req.quality,
+                    out: req.out.clone(),
+                    dry_run: false,
+                    preview_only: req.preview_only,
+                    no_preview: req.no_preview,
+                    mirror: req.mirror.clone(),
+                    bridge: req.bridge.clone(),
+                    verify: req.verify,
+                    metadata: req.metadata,
+                    lyrics: req.lyrics,
+                    cancel: Some(req.cancel.clone()),
+                };
+                flow::execute(&client, &song, &request, &mut on_event)
+            }
+        }
     })();
 
     match outcome {
@@ -728,6 +857,11 @@ fn run_job(req: JobRequest, event_tx: &Sender<WorkerEvent>) {
 struct App {
     options: Options,
     auth: Auth,
+    netease_auth: NeteaseAuth,
+    qq_badge: AuthBadgeState,
+    netease_badge: AuthBadgeState,
+    source: TuiSource,
+    results_source: TuiSource,
     input: TextInput,
     history: Vec<String>,
     history_idx: Option<usize>,
@@ -760,18 +894,46 @@ struct App {
 }
 
 impl App {
-    fn new(options: Options, auth: Auth) -> Result<Self> {
+    fn new(options: Options, auth: Auth, netease_auth: NeteaseAuth) -> Result<Self> {
         let (event_tx, event_rx) = mpsc::channel();
         let (worker_tx, worker_rx) = mpsc::channel();
         spawn_worker(event_tx.clone(), worker_rx);
         let mirror = options.mirror.clone();
+        let source = TuiSource::from_str_loose(&options.source);
         let quality = options.quality;
         let verify = options.verify;
         let metadata = options.metadata;
         let lyrics = options.lyrics;
+        let qq_badge = if auth.logged_in {
+            AuthBadgeState {
+                text: format!("● QQ {}", util::mask(&auth.uin)),
+                color: ACCENT_BRIGHT,
+            }
+        } else {
+            AuthBadgeState {
+                text: "○ QQ匿名".to_string(),
+                color: FG_WARN,
+            }
+        };
+        let netease_badge = if netease_auth.logged_in() {
+            AuthBadgeState {
+                text: "● 网易已登录".to_string(),
+                color: ACCENT_BRIGHT,
+            }
+        } else {
+            AuthBadgeState {
+                text: "○ 网易匿名".to_string(),
+                color: FG_WARN,
+            }
+        };
         Ok(Self {
             options,
             auth,
+            netease_auth,
+            qq_badge,
+            netease_badge,
+            source,
+            results_source: source,
             input: TextInput::new(String::new()),
             history: Vec::new(),
             history_idx: None,
@@ -792,7 +954,7 @@ impl App {
             lyrics,
             searching: false,
             toast: None,
-            last_hint: "输入歌名、歌手或 QQ音乐链接，Enter 搜索 · 支持鼠标点击与滚轮".to_string(),
+            last_hint: "输入歌名/歌手或粘贴 QQ/网易云链接 · s 切曲库 · Y 下载歌词 · r 在线校验".to_string(),
             popup: None,
             areas: LayoutAreas::default(),
             worker_tx,
@@ -838,6 +1000,7 @@ impl App {
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
                 WorkerEvent::SearchDone {
+                    source,
                     page,
                     keyword,
                     result,
@@ -846,6 +1009,7 @@ impl App {
                     match result {
                         Ok(songs) => {
                             let count = songs.len();
+                            self.results_source = source;
                             self.page = page;
                             self.last_query = keyword;
                             let keep: HashSet<String> =
@@ -860,7 +1024,7 @@ impl App {
                                 self.focus = Focus::Results;
                                 self.set_toast(
                                     ToastLevel::Ok,
-                                    format!("第 {page} 页 · 找到 {count} 首"),
+                                    format!("{} · 第 {page} 页 · 找到 {count} 首", source.label()),
                                 );
                             }
                         }
@@ -869,6 +1033,19 @@ impl App {
                         }
                     }
                 }
+                WorkerEvent::AuthVerified {
+                    qq_badge,
+                    netease_badge,
+                    summary,
+                } => {
+                    self.qq_badge = qq_badge;
+                    self.netease_badge = netease_badge;
+                    self.set_toast(ToastLevel::Info, summary);
+                }
+                WorkerEvent::LyricSavedManual { result } => match result {
+                    Ok(msg) => self.set_toast(ToastLevel::Ok, msg),
+                    Err(err) => self.set_toast(ToastLevel::Err, err),
+                },
                 WorkerEvent::Job { id, update } => self.on_job_update(id, update),
             }
         }
@@ -1222,6 +1399,13 @@ impl App {
             KeyCode::Char('1') => self.focus = Focus::Search,
             KeyCode::Char('2') => self.focus = Focus::Results,
             KeyCode::Char('3') => self.focus = Focus::Jobs,
+            KeyCode::Char('s') => {
+                self.source = self.source.toggle();
+                self.set_toast(
+                    ToastLevel::Info,
+                    format!("曲库已切换: {}", self.source.label()),
+                );
+            }
             KeyCode::Char('L') => return self.start_login_popup(),
             KeyCode::Char('r') => self.refresh_auth(),
             KeyCode::Char('t') => {
@@ -1334,6 +1518,7 @@ impl App {
             KeyCode::Char(' ') => self.toggle_current(),
             KeyCode::Char('a') => self.toggle_all(),
             KeyCode::Char('d') | KeyCode::Enter => self.enqueue_downloads(),
+            KeyCode::Char('Y') => self.download_current_lyric(),
             KeyCode::Char('/') => self.focus = Focus::Search,
             _ => {}
         }
@@ -1389,15 +1574,16 @@ impl App {
                     Action::None
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    index = (index + 1).min(2);
+                    index = (index + 1).min(3);
                     self.popup = Some(Popup::Login { index });
                     Action::None
                 }
                 KeyCode::Enter => {
                     let kind = match index {
-                        0 => LoginKind::QqMusic,
-                        1 => LoginKind::Wx,
-                        _ => LoginKind::Qq,
+                        0 => TuiLoginChoice::QqMusic,
+                        1 => TuiLoginChoice::Wx,
+                        2 => TuiLoginChoice::Qq,
+                        _ => TuiLoginChoice::Netease,
                     };
                     Action::Login(kind)
                 }
@@ -1489,8 +1675,25 @@ impl App {
     fn start_search(&mut self, page: usize) {
         let keyword = self.input.text.trim().to_string();
         if keyword.is_empty() {
-            self.set_toast(ToastLevel::Warn, "请输入歌名、歌手或 QQ音乐链接");
+            self.set_toast(ToastLevel::Warn, "请输入歌名、歌手，或粘贴 QQ / 网易云链接");
             return;
+        }
+        // 支持直接粘贴网易云音乐链接，立即加入队列
+        if netease::is_netease_link(&keyword) {
+            if let Some(id) = netease::parse_song_id(&keyword) {
+                let mid = id.to_string();
+                let placeholder = Song {
+                    mid: mid.clone(),
+                    media_mid: mid.clone(),
+                    name: format!("网易云 #{mid}"),
+                    ..Default::default()
+                };
+                self.push_history(&keyword);
+                self.enqueue_song(TuiSource::Netease, &placeholder, self.quality, false);
+                self.focus = Focus::Jobs;
+                self.set_toast(ToastLevel::Ok, format!("检测到网易云链接，已入队: {mid}"));
+                return;
+            }
         }
         // 支持直接粘贴 QQ 音乐歌曲链接，立即加入队列
         if keyword.contains("/songDetail/") || keyword.contains("songmid=") {
@@ -1503,9 +1706,9 @@ impl App {
                     ..Default::default()
                 };
                 self.push_history(&keyword);
-                self.enqueue_song(&placeholder, self.quality, self.preview_only);
+                self.enqueue_song(TuiSource::Qq, &placeholder, self.quality, self.preview_only);
                 self.focus = Focus::Jobs;
-                self.set_toast(ToastLevel::Ok, format!("检测到歌曲链接，已入队: {mid}"));
+                self.set_toast(ToastLevel::Ok, format!("检测到 QQ 歌曲链接，已入队: {mid}"));
                 return;
             }
         }
@@ -1525,17 +1728,32 @@ impl App {
         if self.searching {
             return;
         }
+        let source = self.source;
         self.searching = true;
-        self.set_toast(ToastLevel::Info, format!("正在搜索第 {page} 页…"));
+        self.set_toast(
+            ToastLevel::Info,
+            format!("正在搜索 {} 第 {page} 页…", source.label()),
+        );
         let tx = self.event_sender();
         let auth = self.auth.clone();
+        let ne_auth = self.netease_auth.clone();
         let proxy = self.options.proxy.clone();
         let insecure = self.options.insecure;
         let kw_clone = keyword.clone();
         thread::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let client = QqClient::new(auth, proxy.as_deref(), insecure)?;
-                client.search_page(&keyword, PAGE_SIZE, page)
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match source {
+                TuiSource::Qq => {
+                    let client = QqClient::new(auth, proxy.as_deref(), insecure)?;
+                    client.search_page(&keyword, PAGE_SIZE, page)
+                }
+                TuiSource::Netease => {
+                    let client = NeteaseClient::new(ne_auth, proxy.as_deref(), insecure)?;
+                    if let Some(id) = netease::parse_song_id(&keyword) {
+                        return Ok(vec![netease_song_to_song(client.detail(id)?)]);
+                    }
+                    let list = client.search_page(&keyword, PAGE_SIZE, page)?;
+                    Ok(list.into_iter().map(netease_song_to_song).collect())
+                }
             }));
             let result = match result {
                 Ok(Ok(songs)) => Ok(songs),
@@ -1543,6 +1761,7 @@ impl App {
                 Err(_) => Err("搜索线程异常退出".to_string()),
             };
             let _ = tx.send(WorkerEvent::SearchDone {
+                source,
                 page,
                 keyword: kw_clone,
                 result,
@@ -1554,19 +1773,162 @@ impl App {
         self.event_tx.clone()
     }
 
+    fn spawn_auth_verify(&self) {
+        let tx = self.event_sender();
+        let auth = self.auth.clone();
+        let ne_auth = self.netease_auth.clone();
+        let proxy = self.options.proxy.clone();
+        let insecure = self.options.insecure;
+        thread::spawn(move || {
+            let qq_badge = if !auth.logged_in {
+                AuthBadgeState {
+                    text: "○ QQ匿名".to_string(),
+                    color: FG_WARN,
+                }
+            } else {
+                match auth.verify(proxy.as_deref(), insecure) {
+                    Ok(SessionStatus::Valid { nick, vip_type, .. }) => {
+                        let vip = match vip_type {
+                            2 => "豪华绿钻",
+                            1 => "绿钻",
+                            _ => "已登录",
+                        };
+                        let who = if nick.is_empty() {
+                            vip.to_string()
+                        } else {
+                            format!("{}·{}", shorten_right(&nick, 8), vip)
+                        };
+                        AuthBadgeState {
+                            text: format!("● QQ {who}"),
+                            color: ACCENT_BRIGHT,
+                        }
+                    }
+                    Ok(SessionStatus::Invalid { code, .. }) => AuthBadgeState {
+                        text: format!("✗ QQ失效({code})"),
+                        color: FG_ERR,
+                    },
+                    Ok(SessionStatus::Anonymous) => AuthBadgeState {
+                        text: "○ QQ匿名".to_string(),
+                        color: FG_WARN,
+                    },
+                    Err(_) => AuthBadgeState {
+                        text: format!("● QQ {}", util::mask(&auth.uin)),
+                        color: FG_WARN,
+                    },
+                }
+            };
+
+            let netease_badge = if !ne_auth.logged_in() {
+                AuthBadgeState {
+                    text: "○ 网易匿名".to_string(),
+                    color: FG_WARN,
+                }
+            } else {
+                match NeteaseClient::new(ne_auth, proxy.as_deref(), insecure)
+                    .and_then(|c| c.account())
+                {
+                    Ok(acc) if acc.logged_in => {
+                        let who = if acc.nickname.is_empty() {
+                            acc.vip_label().to_string()
+                        } else {
+                            format!("{}·{}", shorten_right(&acc.nickname, 8), acc.vip_label())
+                        };
+                        AuthBadgeState {
+                            text: format!("● 网易 {who}"),
+                            color: ACCENT_BRIGHT,
+                        }
+                    }
+                    Ok(_) => AuthBadgeState {
+                        text: "✗ 网易失效".to_string(),
+                        color: FG_ERR,
+                    },
+                    Err(_) => AuthBadgeState {
+                        text: "● 网易(待校验)".to_string(),
+                        color: FG_WARN,
+                    },
+                }
+            };
+            let summary = format!("在线校验完成：{} | {}", qq_badge.text, netease_badge.text);
+            let _ = tx.send(WorkerEvent::AuthVerified {
+                qq_badge,
+                netease_badge,
+                summary,
+            });
+        });
+    }
+
     fn refresh_auth(&mut self) {
-        match self.options.load_auth() {
-            Ok(auth) => {
-                let label = if auth.logged_in {
-                    format!("已登录（uin={}）", util::mask(&auth.uin))
-                } else {
-                    "匿名".to_string()
-                };
-                self.auth = auth;
-                self.set_toast(ToastLevel::Ok, format!("登录态已刷新: {label}"));
-            }
-            Err(e) => self.set_toast(ToastLevel::Err, format!("读取 Cookie 失败: {e:#}")),
+        if let Ok(auth) = self.options.load_auth() {
+            self.auth = auth;
         }
+        if let Ok(ne_auth) = self.options.load_netease_auth() {
+            self.netease_auth = ne_auth;
+        }
+        self.set_toast(ToastLevel::Info, "正在在线校验 QQ 与网易云登录态…");
+        self.spawn_auth_verify();
+    }
+
+    fn download_current_lyric(&mut self) {
+        let Some(idx) = self.table_state.selected() else {
+            self.set_toast(ToastLevel::Warn, "请先选择一首歌曲再下载歌词");
+            return;
+        };
+        let Some(song) = self.results.get(idx).cloned() else {
+            return;
+        };
+        let source = self.results_source;
+        let out_dir = self.options.out.clone();
+        let tx = self.event_sender();
+        let auth = self.auth.clone();
+        let ne_auth = self.netease_auth.clone();
+        let proxy = self.options.proxy.clone();
+        let insecure = self.options.insecure;
+        self.set_toast(ToastLevel::Info, format!("正在下载歌词: {}…", song.name));
+        thread::spawn(move || {
+            let res = (|| -> Result<String> {
+                let data = match source {
+                    TuiSource::Qq => {
+                        let client = QqClient::new(auth, proxy.as_deref(), insecure)?;
+                        crate::lyric::fetch(&client, &song.mid)?
+                    }
+                    TuiSource::Netease => {
+                        let id = netease::parse_song_id(&song.mid)
+                            .ok_or_else(|| anyhow::anyhow!("非法网易云 ID"))?;
+                        let client = NeteaseClient::new(ne_auth, proxy.as_deref(), insecure)?;
+                        client.lyric(id)?
+                    }
+                };
+                let Some(data) = data else {
+                    bail!("《{}》暂无可用歌词", song.name);
+                };
+                std::fs::create_dir_all(&out_dir)?;
+                let artist = util::sanitize(&song.artist_str());
+                let title = util::sanitize(&song.name);
+                let base = if artist.is_empty() {
+                    title
+                } else {
+                    format!("{artist} - {title}")
+                };
+                let target = out_dir.join(format!("{}.lrc", util::truncate_bytes(&base, 180)));
+                let content = if data.lrc.ends_with('\n') {
+                    data.lrc
+                } else {
+                    format!("{}\n", data.lrc)
+                };
+                std::fs::write(&target, content.as_bytes())?;
+                Ok(format!(
+                    "已保存歌词: {}（{} 行）",
+                    target
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| target.display().to_string()),
+                    data.lines.len()
+                ))
+            })();
+            let _ = tx.send(WorkerEvent::LyricSavedManual {
+                result: res.map_err(|e| format!("{e:#}")),
+            });
+        });
     }
 
     fn start_login_popup(&mut self) -> Action {
@@ -1574,53 +1936,67 @@ impl App {
             self.set_toast(ToastLevel::Warn, "当前是 --anon 纯匿名模式，登录不会生效");
             return Action::None;
         }
-        if self
-            .options
-            .cookie
-            .as_deref()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false)
-        {
-            self.set_toast(
-                ToastLevel::Warn,
-                "--cookie 指定的 Cookie 优先于扫码登录，请去掉该参数后再登录",
-            );
-            return Action::None;
-        }
-        if std::env::var_os("QQMUSIC_COOKIE")
-            .map(|v| !v.is_empty())
-            .unwrap_or(false)
-        {
-            self.set_toast(
-                ToastLevel::Warn,
-                "QQMUSIC_COOKIE 环境变量优先于扫码登录，请先 unset 再登录",
-            );
-            return Action::None;
-        }
-        self.popup = Some(Popup::Login { index: 0 });
+        let default_idx = if self.source == TuiSource::Netease { 3 } else { 0 };
+        self.popup = Some(Popup::Login { index: default_idx });
         Action::None
     }
 
-    fn suspend_and_login(&mut self, terminal: &mut DefaultTerminal, kind: LoginKind) -> Result<()> {
+    fn suspend_and_login(
+        &mut self,
+        terminal: &mut DefaultTerminal,
+        choice: TuiLoginChoice,
+    ) -> Result<()> {
         leave_terminal();
         println!();
         println!("{}", crate::ui::bold("扫码登录（完成后按 Enter 返回界面）"));
         println!();
-        let opts = LoginOpts {
-            open_browser: true,
-            timeout: Duration::from_secs(180),
-            proxy: self.options.proxy.clone(),
-            insecure: self.options.insecure,
-        };
         #[cfg(unix)]
         unsafe {
             for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {
                 libc::signal(sig, libc::SIG_DFL);
             }
         }
-        let result = login::login(kind, &opts);
+
+        let outcome: Result<(bool, String)> = match choice {
+            TuiLoginChoice::Netease => {
+                let opts = netease::login::LoginOptions {
+                    timeout: Duration::from_secs(180),
+                    proxy: self.options.proxy.clone(),
+                    insecure: self.options.insecure,
+                };
+                netease::login::login(&opts).and_then(|auth| {
+                    let target = self
+                        .options
+                        .netease_cookie_file
+                        .clone()
+                        .unwrap_or_else(netease::default_cookie_path);
+                    netease::write_cookie_file(&target, &auth.cookie)?;
+                    Ok((true, auth.cookie))
+                })
+            }
+            qq_choice => {
+                let kind = match qq_choice {
+                    TuiLoginChoice::QqMusic => LoginKind::QqMusic,
+                    TuiLoginChoice::Wx => LoginKind::Wx,
+                    _ => LoginKind::Qq,
+                };
+                let opts = LoginOpts {
+                    open_browser: true,
+                    timeout: Duration::from_secs(180),
+                    proxy: self.options.proxy.clone(),
+                    insecure: self.options.insecure,
+                };
+                login::login(kind, &opts).map(|auth| {
+                    if let Some(path) = &self.options.cookie_file {
+                        let _ = write_cookie_file(path, &auth.cookie);
+                    }
+                    (false, auth.cookie)
+                })
+            }
+        };
+
         install_signal_handlers();
-        if let Err(e) = &result {
+        if let Err(e) = &outcome {
             eprintln!("{} {e:#}", crate::ui::err("登录失败:"));
         }
         println!();
@@ -1630,21 +2006,23 @@ impl App {
 
         *terminal = init_terminal()?;
 
-        match result {
-            Ok(auth) => {
-                let extra = if let Some(path) = &self.options.cookie_file {
-                    match write_cookie_file(path, &auth.cookie) {
-                        Ok(()) => Some(format!("已写入 {}", path.display())),
-                        Err(e) => Some(format!("自定义 Cookie 文件写入失败: {e}")),
-                    }
-                } else {
-                    None
-                };
-                self.auth = auth;
-                match extra {
-                    Some(extra) => self.set_toast(ToastLevel::Warn, format!("登录成功；{extra}")),
-                    None => self.set_toast(ToastLevel::Ok, "登录成功，Cookie 已更新"),
+        match outcome {
+            Ok((is_netease, _)) => {
+                if let Ok(a) = self.options.load_auth() {
+                    self.auth = a;
                 }
+                if let Ok(na) = self.options.load_netease_auth() {
+                    self.netease_auth = na;
+                }
+                self.set_toast(
+                    ToastLevel::Ok,
+                    if is_netease {
+                        "网易云登录成功，正在在线校验会员状态…"
+                    } else {
+                        "QQ 音乐登录成功，正在在线校验会员状态…"
+                    },
+                );
+                self.spawn_auth_verify();
             }
             Err(e) => self.set_toast(ToastLevel::Err, format!("登录失败: {e:#}")),
         }
@@ -1728,19 +2106,31 @@ impl App {
         }
     }
 
-    fn enqueue_song(&mut self, song: &Song, quality: Quality, preview_only: bool) -> bool {
+    fn enqueue_song(
+        &mut self,
+        platform: TuiSource,
+        song: &Song,
+        quality: Quality,
+        preview_only: bool,
+    ) -> bool {
         let id = self.next_job_id;
         self.next_job_id += 1;
         let cancel = Arc::new(AtomicBool::new(false));
-        let job = TuiJob::new(id, song, quality, preview_only, cancel.clone());
+        let eff_preview = if platform == TuiSource::Netease {
+            false
+        } else {
+            preview_only
+        };
+        let job = TuiJob::new(id, platform, song, quality, eff_preview, cancel.clone());
         self.jobs.insert(0, job);
         let request = JobRequest {
             id,
+            platform,
             mid: song.mid.clone(),
             name: song.name.clone(),
             artist: song.artist_str(),
             quality,
-            preview_only,
+            preview_only: eff_preview,
             no_preview: self.no_preview,
             mirror: self.mirror.clone(),
             verify: self.verify,
@@ -1750,6 +2140,8 @@ impl App {
             anon: self.options.anon,
             cookie: self.options.cookie.clone(),
             cookie_file: self.options.cookie_file.clone(),
+            netease_cookie: self.options.netease_cookie.clone(),
+            netease_cookie_file: self.options.netease_cookie_file.clone(),
             proxy: self.options.proxy.clone(),
             insecure: self.options.insecure,
             out: self.options.out.clone(),
@@ -1782,12 +2174,13 @@ impl App {
         }
 
         let mut count = 0;
+        let source = self.results_source;
         let songs: Vec<Song> = indices
             .into_iter()
             .filter_map(|i| self.results.get(i).cloned())
             .collect();
         for song in songs {
-            if !self.enqueue_song(&song, self.quality, self.preview_only) {
+            if !self.enqueue_song(source, &song, self.quality, self.preview_only) {
                 break;
             }
             count += 1;
@@ -1821,10 +2214,11 @@ impl App {
             },
             ..Default::default()
         };
+        let platform = job.platform;
         let q = job.requested_quality;
         let p = job.requested_preview;
         let name = job.name.clone();
-        if self.enqueue_song(&song, q, p) {
+        if self.enqueue_song(platform, &song, q, p) {
             self.set_toast(ToastLevel::Ok, format!("已重新入队: {name}（{}）", q.label()));
         }
     }
@@ -1982,29 +2376,29 @@ impl App {
         let [row1, row2] =
             Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
 
+        let right_w = (area.width / 4).clamp(16, 34);
         let [left1, right1] =
-            Layout::horizontal([Constraint::Percentage(65), Constraint::Percentage(35)])
-                .areas(row1);
+            Layout::horizontal([Constraint::Min(0), Constraint::Length(right_w)]).areas(row1);
 
+        let (src_fg, src_bg) = match self.source {
+            TuiSource::Qq => (Color::Rgb(8, 22, 16), ACCENT),
+            TuiSource::Netease => (Color::Rgb(255, 240, 240), Color::Rgb(198, 52, 62)),
+        };
         let mut brand_spans = vec![
             Span::styled(
-                " ♫ qqmusic-dl ",
+                format!(" ♫ {} ", self.source.label()),
                 Style::default()
-                    .fg(Color::Rgb(8, 22, 16))
-                    .bg(ACCENT)
+                    .fg(src_fg)
+                    .bg(src_bg)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
         ];
-        if self.auth.logged_in {
-            brand_spans.push(pill(
-                &format!("● 已登录 {}", util::mask(&self.auth.uin)),
-                ACCENT_BRIGHT,
-                BG_PILL,
-            ));
-        } else {
-            brand_spans.push(pill("○ 匿名模式", FG_WARN, BG_PILL));
-        }
+        let active_badge = match self.source {
+            TuiSource::Qq => &self.qq_badge,
+            TuiSource::Netease => &self.netease_badge,
+        };
+        brand_spans.push(pill(&active_badge.text, active_badge.color, BG_PILL));
         brand_spans.push(Span::raw(" "));
         let q_color = match self.quality {
             Quality::Flac => FG_FLAC,
@@ -2012,36 +2406,37 @@ impl App {
             Quality::Mp3_128 => FG_CYAN,
         };
         brand_spans.push(pill(self.quality.label(), q_color, BG_PILL));
-        brand_spans.push(Span::raw(" "));
-        brand_spans.push(pill(&format!("镜像:{}", self.mirror), FG_CYAN, BG_PILL));
-
-        if self.preview_only {
+        if self.source == TuiSource::Qq {
             brand_spans.push(Span::raw(" "));
-            brand_spans.push(pill("仅60s试听", FG_WARN, BG_PILL));
-        } else if self.no_preview {
-            brand_spans.push(Span::raw(" "));
-            brand_spans.push(pill("禁回落试听", FG_DIM, BG_PILL));
+            brand_spans.push(pill(&format!("镜像:{}", self.mirror), FG_CYAN, BG_PILL));
+            if self.preview_only {
+                brand_spans.push(Span::raw(" "));
+                brand_spans.push(pill("60s试听", FG_WARN, BG_PILL));
+            } else if self.no_preview {
+                brand_spans.push(Span::raw(" "));
+                brand_spans.push(pill("禁试听", FG_DIM, BG_PILL));
+            }
+            if self.options.bridge.is_some() {
+                brand_spans.push(Span::raw(" "));
+                brand_spans.push(pill("票据桥", FG_FLAC, BG_PILL));
+            }
         }
         if !self.verify {
             brand_spans.push(Span::raw(" "));
             brand_spans.push(pill("免校验", FG_DIM, BG_PILL));
         }
         brand_spans.push(Span::raw(" "));
-        if self.metadata {
-            brand_spans.push(pill("元数据", ACCENT_BRIGHT, BG_PILL));
-        } else {
-            brand_spans.push(pill("无元数据", FG_DIM, BG_PILL));
-        }
+        brand_spans.push(pill(
+            if self.metadata { "元数据" } else { "无元数据" },
+            if self.metadata { ACCENT_BRIGHT } else { FG_DIM },
+            BG_PILL,
+        ));
         brand_spans.push(Span::raw(" "));
-        if self.lyrics {
-            brand_spans.push(pill("歌词", FG_CYAN, BG_PILL));
-        } else {
-            brand_spans.push(pill("无歌词", FG_DIM, BG_PILL));
-        }
-        if self.options.bridge.is_some() {
-            brand_spans.push(Span::raw(" "));
-            brand_spans.push(pill("票据桥", FG_FLAC, BG_PILL));
-        }
+        brand_spans.push(pill(
+            if self.lyrics { "LRC" } else { "无LRC" },
+            if self.lyrics { FG_CYAN } else { FG_DIM },
+            BG_PILL,
+        ));
         if self.searching || self.jobs.iter().any(|j| j.status.is_active()) {
             brand_spans.push(Span::styled(
                 format!("  {}", SPINNER[self.spin % SPINNER.len()]),
@@ -2132,9 +2527,15 @@ impl App {
             })
             .title(Line::from(vec![
                 Span::styled(
-                    " ⌕ 搜索 ",
+                    format!(" ⌕ 搜索 [{}] ", self.source.label()),
                     Style::default()
-                        .fg(if focused { ACCENT_BRIGHT } else { FG_SOFT })
+                        .fg(if self.source == TuiSource::Netease {
+                            FG_NETEASE
+                        } else if focused {
+                            ACCENT_BRIGHT
+                        } else {
+                            FG_SOFT
+                        })
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
@@ -2156,7 +2557,7 @@ impl App {
         if self.input.text.is_empty() {
             frame.render_widget(
                 Paragraph::new(Span::styled(
-                    "输入歌名 / 歌手，或粘贴 QQ音乐链接（如 晴天 周杰伦）",
+                    "输入歌名 / 歌手，或粘贴 QQ / 网易云歌曲链接（s 切换曲库）",
                     Style::default().fg(FG_DIM),
                 )),
                 inner,
@@ -2563,14 +2964,14 @@ impl App {
                 ("?", "帮助"),
             ],
             Focus::Results => &[
+                ("s", "切曲库"),
                 ("Space", "勾选"),
-                ("a", "全选"),
                 ("d/Enter", "下载"),
+                ("Y", "下歌词"),
                 ("[ ]", "翻页"),
                 ("t", "音质"),
-                ("m", "镜像"),
                 ("L", "登录"),
-                ("o", "目录"),
+                ("r", "校验"),
                 ("?", "帮助"),
                 ("q", "退出"),
             ],
@@ -2654,10 +3055,11 @@ impl App {
                     .fg(ACCENT_BRIGHT)
                     .add_modifier(Modifier::BOLD),
             )),
-            help_row("t / m", "切换音质（128→320→FLAC）/ 匿名镜像源"),
+            help_row("s / Y", "切换曲库（QQ音乐 ⇄ 网易云）/ 单独下载当前曲目 .lrc 歌词"),
+            help_row("t / m", "切换音质（128→320→FLAC）/ QQ 匿名镜像源"),
             help_row("v / f / V", "仅试听 60s / 禁止回落试听 / 开关时长校验"),
             help_row("M / y", "开关写入元数据（标签+封面）/ 下载逐行歌词 (.lrc)"),
-            help_row("L / r / o", "扫码登录 / 刷新本地 Cookie / 修改下载目录"),
+            help_row("L / r / o", "扫码登录（含网易云）/ 在线校验登录态 / 修改下载目录"),
             help_row("q / Ctrl+C", "退出（有任务进行中时会确认）/ 立即退出"),
             Line::from(""),
             Line::from(Span::styled(
@@ -2695,6 +3097,7 @@ impl App {
             ("QQ音乐 App 扫码", "推荐 · 同一个码也支持手机 QQ / 微信"),
             ("微信扫码", "open.weixin.qq.com"),
             ("QQ 扫码", "手机 QQ 扫一扫"),
+            ("网易云音乐 App 扫码", "music.163.com · 解锁黑胶 VIP 320k / FLAC"),
         ];
         let mut lines = vec![Line::from(Span::styled(
             "登录后，VIP 曲目可走账号直链（320k / FLAC）。",
@@ -2960,7 +3363,7 @@ impl App {
 enum Action {
     None,
     Quit,
-    Login(LoginKind),
+    Login(TuiLoginChoice),
 }
 
 // ==================== 小工具 ====================
@@ -3202,6 +3605,7 @@ mod tests {
             out: PathBuf::from("."),
             quality: Quality::Mp3_320,
             mirror: "auto".to_string(),
+            source: "qq".to_string(),
             verify: true,
             metadata: true,
             lyrics: true,
@@ -3211,8 +3615,10 @@ mod tests {
             anon: true,
             cookie: None,
             cookie_file: None,
+            netease_cookie: None,
+            netease_cookie_file: None,
         };
-        App::new(options, Auth::anonymous()).expect("app")
+        App::new(options, Auth::anonymous(), NeteaseAuth::anonymous()).expect("app")
     }
 
     #[test]

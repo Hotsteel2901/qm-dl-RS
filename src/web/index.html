@@ -688,6 +688,28 @@ body.player-open .batch-bar { bottom: 96px; }
   .song-row { grid-template-columns: 26px 40px minmax(0, 1fr) 54px 106px; gap: 8px; padding: 10px 12px; }
   .song-duration { display: none; }
 }
+
+.src-switch{display:inline-flex;background:var(--surface-2);border:1px solid var(--line);border-radius:999px;padding:3px;gap:2px;flex-shrink:0}
+.src-switch button{border:none;background:transparent;color:var(--muted);padding:6px 12px;border-radius:999px;font-size:13px;font-weight:600;cursor:pointer;transition:all .16s;display:inline-flex;align-items:center;gap:6px}
+.src-switch button.active[data-src="qq"]{background:rgba(49,194,124,.18);color:#22c55e;box-shadow:inset 0 0 0 1px rgba(49,194,124,.35)}
+.src-switch button.active[data-src="netease"]{background:rgba(239,68,68,.18);color:#f87171;box-shadow:inset 0 0 0 1px rgba(239,68,68,.38)}
+.src-dot{width:7px;height:7px;border-radius:50%;display:inline-block}
+.src-dot.qq{background:#22c55e}
+.src-dot.netease{background:#ef4444}
+.chip.err{color:#f87171;border-color:rgba(239,68,68,.4);background:rgba(239,68,68,.12)}
+.chip.err .dot{background:#ef4444}
+.adv-options{display:flex;flex-wrap:wrap;align-items:center;gap:12px 16px;margin-top:10px;padding:10px 14px;border-radius:12px;background:var(--surface-2);border:1px dashed var(--line);font-size:13px}
+.adv-options[hidden]{display:none}
+.plat-tag{display:inline-flex;align-items:center;padding:1px 6px;border-radius:6px;font-size:11px;font-weight:700;letter-spacing:.2px;margin-right:6px;vertical-align:middle}
+.plat-tag.qq{background:rgba(49,194,124,.16);color:#22c55e}
+.plat-tag.netease{background:rgba(239,68,68,.16);color:#f87171}
+.vip-tag{display:inline-flex;align-items:center;padding:1px 5px;border-radius:5px;font-size:10px;font-weight:700;background:rgba(245,158,11,.16);color:#f59e0b;margin-left:6px}
+.auth-cards{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px 0 14px}
+@media(max-width:640px){.auth-cards{grid-template-columns:1fr}}
+.auth-card{padding:10px 12px;border-radius:12px;border:1px solid var(--line);background:var(--surface-2);display:flex;flex-direction:column;gap:4px;font-size:12.5px}
+.auth-card-head{display:flex;align-items:center;justify-content:space-between;font-weight:700}
+.auth-card-sub{color:var(--muted);font-size:12px;word-break:break-word}
+
 </style>
 </head>
 <body>
@@ -703,7 +725,7 @@ body.player-open .batch-bar { bottom: 96px; }
       </div>
       <div>
         <h1>qqmusic-dl</h1>
-        <p>本地音乐工作台 · 直链 / 镜像 / 票据桥</p>
+        <p>QQ 音乐 · 网易云音乐双曲库工作台</p>
       </div>
     </div>
 
@@ -719,7 +741,8 @@ body.player-open .batch-bar { bottom: 96px; }
     </nav>
 
     <div class="top-actions">
-      <button id="auth-badge" class="chip" type="button" title="账号与扫码登录"><span class="dot"></span>读取中…</button>
+      <button id="auth-badge" class="chip" type="button" title="QQ 音乐账号状态（点击登录或在线校验）"><span class="dot"></span>QQ 读取中…</button>
+      <button id="ne-auth-badge" class="chip" type="button" title="网易云音乐账号状态（点击登录或在线校验）"><span class="dot"></span>网易 读取中…</button>
       <span id="bridge-badge" class="chip" hidden>票据桥</span>
       <button id="settings-btn" class="icon-btn" type="button" title="账号与运行设置" aria-label="设置">
         <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -739,10 +762,14 @@ body.player-open .batch-bar { bottom: 96px; }
   <div id="view-discover">
     <section class="hero" aria-label="搜索">
       <div class="search-row">
+        <div class="src-switch" id="source-group" role="group" aria-label="曲库来源">
+          <button type="button" data-src="qq" class="active"><span class="src-dot qq"></span>QQ音乐</button>
+          <button type="button" data-src="netease"><span class="src-dot netease"></span>网易云</button>
+        </div>
         <div class="search-box">
           <svg class="ic" viewBox="0 0 24 24" style="color:var(--muted)"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
           <input id="search-input" type="search" autocomplete="off" spellcheck="false"
-                 placeholder="搜索歌名 / 歌手，或粘贴 QQ音乐歌曲链接 / songmid" aria-label="搜索关键词">
+                 placeholder="搜索歌名 / 歌手，或粘贴 QQ / 网易云歌曲链接与 ID" aria-label="搜索关键词">
           <kbd>/</kbd>
         </div>
         <button id="search-btn" class="btn primary" type="button">搜索</button>
@@ -755,6 +782,11 @@ body.player-open .batch-bar { bottom: 96px; }
           <button type="button" data-q="320">320k</button>
           <button type="button" data-q="flac">FLAC</button>
         </div>
+        <label><input id="metadata-check" type="checkbox"> 写入元数据</label>
+        <label><input id="lyrics-check" type="checkbox"> 逐行歌词 (.lrc)</label>
+        <button id="adv-toggle-btn" class="btn small ghost" type="button" style="margin-left:auto">高级选项 ▾</button>
+      </div>
+      <div id="adv-options" class="adv-options" hidden>
         <label><span class="group-label">每页</span>
           <select id="limit-select">
             <option value="10">10</option>
@@ -763,7 +795,7 @@ body.player-open .batch-bar { bottom: 96px; }
             <option value="50">50</option>
           </select>
         </label>
-        <label><span class="group-label">镜像</span>
+        <label id="opt-mirror-wrap"><span class="group-label">QQ 匿名镜像</span>
           <select id="mirror-select">
             <option value="auto">auto</option>
             <option value="migu">咪咕</option>
@@ -772,11 +804,10 @@ body.player-open .batch-bar { bottom: 96px; }
             <option value="off">关闭</option>
           </select>
         </label>
-        <label><input id="preview-check" type="checkbox"> 仅试听 60s</label>
-        <label><input id="fallback-check" type="checkbox"> 失败回落试听</label>
+        <label id="opt-preview-wrap"><input id="preview-check" type="checkbox"> 仅试听 60s</label>
+        <label id="opt-fallback-wrap"><input id="fallback-check" type="checkbox"> 失败回落试听</label>
         <label><input id="verify-check" type="checkbox"> 时长校验</label>
-        <label><input id="metadata-check" type="checkbox"> 写入元数据</label>
-        <label><input id="lyrics-check" type="checkbox"> 逐行歌词 (.lrc)</label>
+        <span id="ne-opt-note" class="muted" hidden style="font-size:12px">网易云曲库走 weapi 直链，无需 QQ 镜像或 60s 试听选项</span>
       </div>
     </section>
 
@@ -800,7 +831,7 @@ body.player-open .batch-bar { bottom: 96px; }
         <div id="results-empty" class="empty-box">
           <div class="em-icon"><svg class="ic" style="width:26px;height:26px" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></div>
           <h3>搜索你想收藏的音乐</h3>
-          <p>支持「歌名 歌手」、直接粘贴 QQ音乐链接、一键直链试听与批量入队</p>
+          <p>支持 QQ 音乐与网易云双曲库、直接粘贴歌曲链接自动识别、直链试听、批量入队与单独保存 .lrc 歌词</p>
         </div>
         <div id="results-pager" class="pager" hidden>
           <span id="pager-info">第 1 页</span>
@@ -818,7 +849,7 @@ body.player-open .batch-bar { bottom: 96px; }
             <span id="queue-summary" class="muted">暂无任务</span>
           </div>
           <div class="head-right">
-            <button id="clear-btn" class="btn small ghost" type="button" disabled>清理已结束</button>
+            <button id="retry-failed-btn" class="btn small ghost" type="button" hidden>重试全部失败</button><button id="clear-btn" class="btn small ghost" type="button" disabled>清理已结束</button>
           </div>
         </div>
         <div class="filter-pills" id="queue-filters">
@@ -844,7 +875,7 @@ body.player-open .batch-bar { bottom: 96px; }
         <span id="lib-summary" class="muted">0 首</span>
       </div>
       <div class="head-right">
-        <input id="lib-filter" class="field-input" style="width:220px;padding:6px 10px" type="search" placeholder="筛选本地歌曲…">
+        <label style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;cursor:pointer;white-space:nowrap"><input id="lib-lyric-only" type="checkbox"> 仅含歌词</label><input id="lib-filter" class="field-input" style="width:200px;padding:6px 10px" type="search" placeholder="筛选本地歌曲…">
         <button id="lib-play-all" class="btn small primary" type="button" disabled>顺序播放</button>
         <button id="lib-refresh" class="btn small ghost" type="button">刷新</button>
       </div>
@@ -919,11 +950,25 @@ body.player-open .batch-bar { bottom: 96px; }
 
     <!-- Tab: QR Login -->
     <div id="stab-qr">
-      <p class="lead">扫码后自动写入本机 Cookie，解锁账号对应的 320k / FLAC 会员直链。</p>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <p class="lead" style="margin:0">扫码后自动写入本机 Cookie，支持 QQ 绿钻与网易云黑胶 VIP。</p>
+        <button id="verify-auth-btn" class="btn small" type="button">在线校验登录态</button>
+      </div>
+      <div class="auth-cards">
+        <div class="auth-card">
+          <div class="auth-card-head"><span>QQ 音乐</span><span id="vc-qq-state" class="muted">-</span></div>
+          <div id="vc-qq-detail" class="auth-card-sub">点击「在线校验登录态」验证票据与会员等级</div>
+        </div>
+        <div class="auth-card">
+          <div class="auth-card-head"><span>网易云音乐</span><span id="vc-ne-state" class="muted">-</span></div>
+          <div id="vc-ne-detail" class="auth-card-sub">点击「在线校验登录态」验证黑胶 VIP 状态</div>
+        </div>
+      </div>
       <div class="tabs" id="login-tabs">
         <button class="tab active" type="button" data-kind="qqmusic">QQ音乐 App</button>
         <button class="tab" type="button" data-kind="wx">微信</button>
         <button class="tab" type="button" data-kind="qq">QQ</button>
+        <button class="tab" type="button" data-kind="netease">网易云 App</button>
       </div>
       <div class="login-body">
         <div class="qr-box">
@@ -943,15 +988,19 @@ body.player-open .batch-bar { bottom: 96px; }
 
     <!-- Tab: Manual Cookie -->
     <div id="stab-cookie" hidden>
-      <p class="lead">直接粘贴浏览器或客户端提取的 QQ 音乐 Cookie（需包含 <code>qm_keyst</code> / <code>qqmusic_key</code> 与 <code>uin</code>）。</p>
+      <div class="tabs" id="cookie-platform-tabs" style="margin-bottom:10px">
+        <button class="tab active" type="button" data-cp="qq">QQ 音乐 Cookie</button>
+        <button class="tab" type="button" data-cp="netease">网易云 Cookie</button>
+      </div>
+      <p id="cookie-lead" class="lead">粘贴 QQ 音乐 Cookie（需包含 <code>qm_keyst</code> / <code>qqmusic_key</code> 与 <code>uin</code>）。</p>
       <div class="form-stack">
         <div class="form-row">
           <label for="cookie-input">Cookie 字符串</label>
           <textarea id="cookie-input" class="field-input" rows="4" placeholder="uin=...; qm_keyst=...;"></textarea>
         </div>
         <div style="display:flex;gap:8px;justify-content:space-between;flex-wrap:wrap">
-          <button id="logout-btn" class="btn danger" type="button">清除登录态（切换匿名）</button>
-          <button id="save-cookie-btn" class="btn primary" type="button">验证并保存 Cookie</button>
+          <button id="logout-btn" class="btn danger" type="button">清除当前平台登录态</button>
+          <button id="save-cookie-btn" class="btn primary" type="button">保存并在线校验</button>
         </div>
       </div>
     </div>
@@ -967,6 +1016,13 @@ body.player-open .batch-bar { bottom: 96px; }
         <div class="form-row">
           <label for="cfg-bridge">会员票据桥地址（留空关闭）</label>
           <input id="cfg-bridge" class="field-input" type="url" placeholder="http://192.168.1.10:8080">
+        </div>
+        <div class="form-row">
+          <label for="cfg-source">服务端默认曲库</label>
+          <select id="cfg-source" class="field-input">
+            <option value="qq">QQ 音乐</option>
+            <option value="netease">网易云音乐</option>
+          </select>
         </div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
           <div class="form-row">
@@ -1033,7 +1089,7 @@ body.player-open .batch-bar { bottom: 96px; }
     <div id="lyric-body" class="lyric-list"></div>
     <div class="modal-footer">
       <button id="lyric-copy" class="btn" type="button" hidden>复制 LRC</button>
-      <button id="lyric-download" class="btn primary" type="button" hidden>下载 .lrc</button>
+      <button id="lyric-save-lib" class="btn" type="button" hidden>保存到曲库目录</button><button id="lyric-download" class="btn primary" type="button" hidden>下载 .lrc</button>
     </div>
   </div>
 </div>
@@ -1090,6 +1146,10 @@ body.player-open .batch-bar { bottom: 96px; }
     library: [],
     playlist: [],
     playIndex: -1,
+    source: store.get("qmdl.source", "qq"),
+    cookiePlatform: "qq",
+    advOpen: store.get("qmdl.adv", "0") === "1",
+    libLyricOnly: false,
     quality: store.get("qmdl.quality", "320"),
     limit: Number(store.get("qmdl.limit", "20")) || 20,
     preview: store.get("qmdl.preview", "0") === "1",
@@ -1178,6 +1238,14 @@ body.player-open .batch-bar { bottom: 96px; }
   }
 
   function applyPrefs() {
+    $$("#source-group button").forEach((b) => b.classList.toggle("active", b.dataset.src === state.source));
+    const isNe = state.source === "netease";
+    $("#opt-mirror-wrap").hidden = isNe;
+    $("#opt-preview-wrap").hidden = isNe;
+    $("#opt-fallback-wrap").hidden = isNe;
+    $("#ne-opt-note").hidden = !isNe;
+    $("#adv-options").hidden = !state.advOpen;
+    $("#adv-toggle-btn").textContent = state.advOpen ? "收起高级 ▴" : "高级选项 ▾";
     $$("#quality-group button").forEach((b) => b.classList.toggle("active", b.dataset.q === state.quality));
     $("#limit-select").value = String(state.limit);
     $("#mirror-select").value = state.mirror;
@@ -1189,6 +1257,8 @@ body.player-open .batch-bar { bottom: 96px; }
   }
 
   function savePrefs() {
+    store.set("qmdl.source", state.source);
+    store.set("qmdl.adv", state.advOpen ? "1" : "0");
     store.set("qmdl.quality", state.quality);
     store.set("qmdl.limit", String(state.limit));
     store.set("qmdl.mirror", state.mirror);
@@ -1237,13 +1307,10 @@ body.player-open .batch-bar { bottom: 96px; }
       const data = await api("/api/health", { timeout: 10000 });
       state.health = data;
       $("#offline-banner").hidden = true;
-      const badge = $("#auth-badge");
-      if (data.auth && data.auth.logged_in) {
-        badge.className = "chip ok";
-        badge.replaceChildren(el("span", "dot"), el("span", "", "已登录 · " + data.auth.uin));
-      } else {
-        badge.className = "chip warn";
-        badge.replaceChildren(el("span", "dot"), el("span", "", "匿名模式 · 点击登录"));
+      renderAuthBadges(data.auth, data.netease_auth);
+      if (store.get("qmdl.source", null) === null && data.default_source) {
+        state.source = data.default_source;
+        applyPrefs();
       }
       $("#bridge-badge").hidden = !data.bridge;
       $("#bridge-badge").title = data.bridge || "";
@@ -1263,9 +1330,67 @@ body.player-open .batch-bar { bottom: 96px; }
     }
   }
 
+  function renderAuthBadges(qq, ne) {
+    const qBadge = $("#auth-badge");
+    const nBadge = $("#ne-auth-badge");
+    if (qq && qq.logged_in) {
+      if (qq.verify_status === "invalid") {
+        qBadge.className = "chip err";
+        qBadge.replaceChildren(el("span", "dot"), el("span", "", "QQ 票据失效"));
+      } else {
+        qBadge.className = "chip ok";
+        const label = qq.nick ? `${qq.nick}${qq.vip_label ? " · " + qq.vip_label : ""}` : (qq.uin || "已登录");
+        qBadge.replaceChildren(el("span", "dot"), el("span", "", "QQ · " + label));
+      }
+    } else {
+      qBadge.className = "chip warn";
+      qBadge.replaceChildren(el("span", "dot"), el("span", "", "QQ 匿名"));
+    }
+
+    if (ne && ne.logged_in) {
+      if (ne.verify_status === "invalid") {
+        nBadge.className = "chip err";
+        nBadge.replaceChildren(el("span", "dot"), el("span", "", "网易票据失效"));
+      } else {
+        nBadge.className = "chip ok";
+        const label = ne.nickname ? `${ne.nickname}${ne.vip_label ? " · " + ne.vip_label : ""}` : "已登录";
+        nBadge.replaceChildren(el("span", "dot"), el("span", "", "网易 · " + label));
+      }
+    } else {
+      nBadge.className = "chip warn";
+      nBadge.replaceChildren(el("span", "dot"), el("span", "", "网易匿名"));
+    }
+
+    const qSt = $("#vc-qq-state"), qDt = $("#vc-qq-detail");
+    if (qSt && qDt && qq) {
+      qSt.textContent = !qq.logged_in ? "匿名" : qq.verify_status === "valid" ? (qq.vip_label || "有效") : qq.verify_status === "invalid" ? "已失效" : "待校验";
+      qDt.textContent = qq.verify_message || (qq.logged_in ? `uin=${qq.uin}（${qq.source || ""}）` : "未登录，VIP 曲目自动走匿名镜像");
+    }
+    const nSt = $("#vc-ne-state"), nDt = $("#vc-ne-detail");
+    if (nSt && nDt && ne) {
+      nSt.textContent = !ne.logged_in ? "匿名" : ne.verify_status === "valid" ? (ne.vip_label || "有效") : ne.verify_status === "invalid" ? "已失效" : "待校验";
+      nDt.textContent = ne.verify_message || (ne.logged_in ? (ne.nickname ? `${ne.nickname} · ${ne.vip_label}` : `来源：${ne.source || ""}`) : "未登录，仅可下载免费曲目");
+    }
+  }
+
+  async function verifyAuthOnline(platform = "all", silent = false) {
+    const btn = $("#verify-auth-btn");
+    if (btn) { btn.disabled = true; btn.textContent = "校验中…"; }
+    try {
+      const res = await api("/api/auth/verify", { method: "POST", body: JSON.stringify({ platform }), timeout: 25000 });
+      renderAuthBadges(res.auth, res.netease_auth);
+      if (!silent) toast("双平台登录态在线校验完成", "ok");
+    } catch (e) {
+      if (!silent) toast("在线校验失败: " + e.message, "err", 5000);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "在线校验登录态"; }
+    }
+  }
+
   async function loadConfigForm() {
     try {
       const cfg = await api("/api/config");
+      $("#cfg-source").value = cfg.default_source || "qq";
       $("#cfg-outdir").value = cfg.out_dir || "";
       $("#cfg-bridge").value = cfg.bridge || "";
       $("#cfg-quality").value = cfg.default_quality || "320";
@@ -1284,9 +1409,18 @@ body.player-open .batch-bar { bottom: 96px; }
     if (!q) { toast("请输入歌名、歌手或 QQ音乐链接", "warn"); return; }
     if (state.searching) return;
 
+    if (q.includes("music.163.com")) {
+      state.source = "netease";
+      applyPrefs();
+      savePrefs();
+    } else if (q.includes("y.qq.com")) {
+      state.source = "qq";
+      applyPrefs();
+      savePrefs();
+    }
     if (q.includes("/songDetail/") || q.includes("songmid=")) {
       pushHistory(q);
-      await enqueue([{ songmid: q, name: q, artist: "" }]);
+      await enqueue([{ platform: "qq", songmid: q, name: q, artist: "" }]);
       return;
     }
 
@@ -1303,7 +1437,7 @@ body.player-open .batch-bar { bottom: 96px; }
 
     try {
       const data = await api(
-        `/api/search?q=${encodeURIComponent(q)}&limit=${state.limit}&page=${page}`,
+        `/api/search?q=${encodeURIComponent(q)}&limit=${state.limit}&page=${page}&source=${encodeURIComponent(state.source)}`,
         { timeout: 60000 }
       );
       state.songs = data.songs || [];
@@ -1311,7 +1445,8 @@ body.player-open .batch-bar { bottom: 96px; }
       state.hasMore = !!data.has_more;
       state.lastQuery = q;
       renderResults();
-      $("#result-count").textContent = state.songs.length ? `第 ${state.page} 页 · ${state.songs.length} 首` : "0 首";
+      const srcLabel = (data.platform || state.source) === "netease" ? "网易云" : "QQ音乐";
+      $("#result-count").textContent = state.songs.length ? `${srcLabel} · 第 ${state.page} 页 · ${state.songs.length} 首` : "0 首";
     } catch (e) {
       state.songs = [];
       renderResults();
@@ -1356,7 +1491,12 @@ body.player-open .batch-bar { bottom: 96px; }
 
       const cover = makeCover(song.cover_url);
       const main = el("div", "song-main");
-      main.append(el("span", "song-name", song.name), el("span", "song-artist", song.artist || "-"));
+      const nameRow = el("span", "song-name");
+      const plat = song.platform || state.source || "qq";
+      nameRow.append(el("span", "plat-tag " + plat, plat === "netease" ? "网易" : "QQ"), document.createTextNode(song.name));
+      if (plat === "netease" && song.fee === 1) nameRow.append(el("span", "vip-tag", "VIP"));
+      if (plat === "netease" && song.playable === false) nameRow.append(el("span", "vip-tag", "受限"));
+      main.append(nameRow, el("span", "song-artist", song.artist || "-"));
       const album = el("span", "song-album", song.album || "-");
       const dur = el("span", "song-duration", song.duration_text || "");
       const q = bestFlag(song.quality_flags);
@@ -1372,7 +1512,20 @@ body.player-open .batch-bar { bottom: 96px; }
       lrcBtn.type = "button";
       lrcBtn.title = "查看 / 下载逐行歌词";
       lrcBtn.innerHTML = `<svg class="ic" viewBox="0 0 24 24"><path d="M4 6h16"/><path d="M4 12h12"/><path d="M4 18h8"/><circle cx="19" cy="17" r="2"/><path d="M21 17V10"/></svg>`;
-      lrcBtn.addEventListener("click", (e) => { e.stopPropagation(); openLyricModal({ title: `${song.name} · ${song.artist || ""}`, url: `/api/lyric/${encodeURIComponent(song.songmid)}`, downloadUrl: `/api/lyric/${encodeURIComponent(song.songmid)}?download=1&name=${encodeURIComponent((song.artist ? song.artist + " - " : "") + song.name)}`, fileName: `${song.artist ? song.artist + " - " : ""}${song.name}.lrc` }); });
+      lrcBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const plat = song.platform || state.source || "qq";
+        const baseName = `${song.artist ? song.artist + " - " : ""}${song.name}`;
+        openLyricModal({
+          mid: song.songmid,
+          platform: plat,
+          baseName,
+          title: `${song.name} · ${song.artist || ""}`,
+          url: `/api/lyric/${encodeURIComponent(song.songmid)}?source=${encodeURIComponent(plat)}`,
+          downloadUrl: `/api/lyric/${encodeURIComponent(song.songmid)}?source=${encodeURIComponent(plat)}&download=1&name=${encodeURIComponent(baseName)}`,
+          fileName: `${baseName}.lrc`,
+        });
+      });
 
       const resolveBtn = el("button", "row-btn info");
       resolveBtn.type = "button";
@@ -1432,11 +1585,14 @@ body.player-open .batch-bar { bottom: 96px; }
     if (!songs.length) return;
     try {
       const payload = {
+        platform: state.source,
         songs: songs.map((s) => ({
+          platform: s.platform || state.source || "qq",
           mid: s.songmid || s.mid,
           name: s.name || "",
           artist: s.artist || "",
           album_mid: s.album_mid || "",
+          cover_url: s.cover_url || "",
         })),
         quality: state.quality,
         preview: state.preview,
@@ -1471,6 +1627,7 @@ body.player-open .batch-bar { bottom: 96px; }
       const data = await api("/api/resolve", {
         method: "POST",
         body: JSON.stringify({
+          platform: song.platform || state.source || "qq",
           mid: song.songmid,
           quality: state.quality,
           preview: state.preview,
@@ -1507,6 +1664,7 @@ body.player-open .batch-bar { bottom: 96px; }
     $("#lyric-body").replaceChildren();
     $("#lyric-copy").hidden = true;
     $("#lyric-download").hidden = true;
+    $("#lyric-save-lib").hidden = true;
     openModal("lyric-modal");
 
     try {
@@ -1531,6 +1689,7 @@ body.player-open .batch-bar { bottom: 96px; }
       $("#lyric-body").appendChild(frag);
       $("#lyric-copy").hidden = false;
       $("#lyric-download").hidden = false;
+      $("#lyric-save-lib").hidden = !opts.mid;
     } catch (e) {
       $("#lyric-meta").textContent = "加载歌词失败";
       $("#lyric-body").appendChild(el("div", "banner", e.message));
@@ -1685,6 +1844,8 @@ body.player-open .batch-bar { bottom: 96px; }
         ? (active ? `${active} 进行中 · 共 ${jobs.length}` : `共 ${jobs.length} 个`)
         : "暂无任务";
       $("#clear-btn").disabled = !jobs.some((j) => !isActive(j.status));
+      const rf = $("#retry-failed-btn");
+      if (rf) rf.hidden = !jobs.some((j) => j.status === "failed");
     } catch {
       $("#offline-banner").hidden = false;
     } finally {
@@ -1745,9 +1906,11 @@ body.player-open .batch-bar { bottom: 96px; }
 
   function renderLibrary() {
     const q = ($("#lib-filter").value || "").trim().toLowerCase();
-    const files = state.library.filter((f) =>
-      !q || f.title.toLowerCase().includes(q) || f.artist.toLowerCase().includes(q) || f.name.toLowerCase().includes(q)
-    );
+    const files = state.library.filter((f) => {
+      if (state.libLyricOnly && !f.has_lyric) return false;
+      if (!q) return true;
+      return f.title.toLowerCase().includes(q) || f.artist.toLowerCase().includes(q) || f.name.toLowerCase().includes(q) || (f.album || "").toLowerCase().includes(q);
+    });
     const grid = $("#lib-grid");
     grid.replaceChildren();
     $("#lib-empty").hidden = files.length > 0;
@@ -1941,7 +2104,7 @@ body.player-open .batch-bar { bottom: 96px; }
       $("#login-start").hidden = !!st.running;
       $("#login-cancel").hidden = !st.running;
       if (st.running) state.loginTimer = setTimeout(pollLogin, 1100);
-      else if (st.success) refreshHealth();
+      else if (st.success) { refreshHealth(); verifyAuthOnline(st.kind === "netease" ? "netease" : "qq", true); }
     } catch {
       state.loginTimer = setTimeout(pollLogin, 1800);
     }
@@ -1959,6 +2122,32 @@ body.player-open .batch-bar { bottom: 96px; }
     }));
 
     $("#auth-badge").addEventListener("click", () => openSettings("qr"));
+    $("#ne-auth-badge").addEventListener("click", () => {
+      state.loginKind = "netease";
+      $$("#login-tabs .tab").forEach((x) => x.classList.toggle("active", x.dataset.kind === "netease"));
+      openSettings("qr");
+    });
+    $("#verify-auth-btn").addEventListener("click", () => verifyAuthOnline("all", false));
+    $$("#source-group button").forEach((b) => b.addEventListener("click", () => {
+      state.source = b.dataset.src;
+      applyPrefs();
+      savePrefs();
+      toast("已切换曲库：" + (state.source === "netease" ? "网易云音乐" : "QQ 音乐"), "info", 2000);
+    }));
+    $("#adv-toggle-btn").addEventListener("click", () => {
+      state.advOpen = !state.advOpen;
+      applyPrefs();
+      savePrefs();
+    });
+    $$("#cookie-platform-tabs .tab").forEach((t) => t.addEventListener("click", () => {
+      state.cookiePlatform = t.dataset.cp;
+      $$("#cookie-platform-tabs .tab").forEach((x) => x.classList.toggle("active", x === t));
+      const isNe = state.cookiePlatform === "netease";
+      $("#cookie-lead").innerHTML = isNe
+        ? "粘贴网易云音乐 Cookie（需包含 <code>MUSIC_U</code>，可选 <code>__csrf</code>）。"
+        : "粘贴 QQ 音乐 Cookie（需包含 <code>qm_keyst</code> / <code>qqmusic_key</code> 与 <code>uin</code>）。";
+      $("#cookie-input").placeholder = isNe ? "MUSIC_U=...; __csrf=...; os=pc" : "uin=...; qm_keyst=...;";
+    }));
     $("#settings-btn").addEventListener("click", () => openSettings("config"));
     $("#help-btn").addEventListener("click", () => openModal("help-modal"));
     $("#footer-help").addEventListener("click", (e) => { e.preventDefault(); openModal("help-modal"); });
@@ -1983,16 +2172,17 @@ body.player-open .batch-bar { bottom: 96px; }
 
     $("#save-cookie-btn").addEventListener("click", async () => {
       try {
-        await api("/api/auth/cookie", { method: "POST", body: JSON.stringify({ cookie: $("#cookie-input").value }) });
-        toast("Cookie 已验证并保存", "ok");
+        await api("/api/auth/cookie", { method: "POST", body: JSON.stringify({ platform: state.cookiePlatform, cookie: $("#cookie-input").value }) });
+        toast("Cookie 已保存，正在在线校验…", "ok");
         $("#cookie-input").value = "";
+        await verifyAuthOnline(state.cookiePlatform, false);
         refreshHealth();
       } catch (e) { toast(e.message, "err", 6000); }
     });
     $("#logout-btn").addEventListener("click", async () => {
       try {
-        await api("/api/auth/logout", { method: "POST", body: "{}" });
-        toast("已退出登录，恢复匿名模式", "info");
+        await api("/api/auth/logout", { method: "POST", body: JSON.stringify({ platform: state.cookiePlatform }) });
+        toast((state.cookiePlatform === "netease" ? "网易云" : "QQ 音乐") + "已退出登录", "info");
         refreshHealth();
       } catch (e) { toast(e.message, "err"); }
     });
@@ -2001,6 +2191,7 @@ body.player-open .batch-bar { bottom: 96px; }
         await api("/api/config", {
           method: "POST",
           body: JSON.stringify({
+            default_source: $("#cfg-source").value,
             out_dir: $("#cfg-outdir").value.trim(),
             bridge: $("#cfg-bridge").value.trim() || null,
             default_quality: $("#cfg-quality").value,
@@ -2029,8 +2220,16 @@ body.player-open .batch-bar { bottom: 96px; }
     $$("#quality-group button").forEach((b) => b.addEventListener("click", () => { state.quality = b.dataset.q; applyPrefs(); savePrefs(); }));
     $("#limit-select").addEventListener("change", (e) => { state.limit = Number(e.target.value); savePrefs(); });
     $("#mirror-select").addEventListener("change", (e) => { state.mirror = e.target.value; savePrefs(); });
-    $("#preview-check").addEventListener("change", (e) => { state.preview = e.target.checked; savePrefs(); });
-    $("#fallback-check").addEventListener("change", (e) => { state.fallback = e.target.checked; savePrefs(); });
+    $("#preview-check").addEventListener("change", (e) => {
+      state.preview = e.target.checked;
+      if (state.preview) { state.fallback = false; $("#fallback-check").checked = false; }
+      savePrefs();
+    });
+    $("#fallback-check").addEventListener("change", (e) => {
+      state.fallback = e.target.checked;
+      if (state.fallback) { state.preview = false; $("#preview-check").checked = false; }
+      savePrefs();
+    });
     $("#verify-check").addEventListener("change", (e) => { state.verify = e.target.checked; savePrefs(); });
     $("#metadata-check").addEventListener("change", (e) => { state.metadata = e.target.checked; savePrefs(); });
     $("#lyrics-check").addEventListener("change", (e) => { state.lyrics = e.target.checked; savePrefs(); });
@@ -2056,11 +2255,19 @@ body.player-open .batch-bar { bottom: 96px; }
       toast(d.removed ? `已清理 ${d.removed} 个任务` : "无可清理任务", "info");
       fetchJobs();
     });
+    $("#retry-failed-btn").addEventListener("click", async () => {
+      const failed = Array.from(state.jobs.values()).filter((j) => j.status === "failed");
+      for (const j of failed) {
+        try { await api(`/api/jobs/${j.id}/retry`, { method: "POST", body: "{}" }); } catch {}
+      }
+      toast(`已重新入队 ${failed.length} 个失败任务`, "ok");
+      fetchJobs();
+    });
 
     $("#resolve-play").addEventListener("click", () => {
       if (!state.resolved) return;
       const { song, data } = state.resolved;
-      playTrack({ title: song.name, sub: `${song.artist} · ${data.quality_label} · 在线直链`, src: data.url, cover: song.cover_url, lyricUrl: `/api/lyric/${encodeURIComponent(song.songmid)}` });
+      playTrack({ title: song.name, sub: `${song.artist} · ${data.quality_label} · 在线直链`, src: data.url, cover: song.cover_url, lyricUrl: `/api/lyric/${encodeURIComponent(song.songmid)}?source=${encodeURIComponent(song.platform || state.source || "qq")}` });
       closeModal("resolve-modal");
     });
     $("#resolve-copy").addEventListener("click", () => {
@@ -2077,6 +2284,21 @@ body.player-open .batch-bar { bottom: 96px; }
       if (!state.lyricModal) return;
       navigator.clipboard?.writeText(state.lyricModal.lrc).then(() => toast("LRC 歌词已复制", "ok"));
     });
+    $("#lyric-save-lib").addEventListener("click", async () => {
+      if (!state.lyricModal || !state.lyricModal.mid) return;
+      try {
+        const res = await api("/api/lyric/save", {
+          method: "POST",
+          body: JSON.stringify({
+            mid: state.lyricModal.mid,
+            platform: state.lyricModal.platform || "qq",
+            name: state.lyricModal.baseName || state.lyricModal.mid,
+          }),
+        });
+        toast(`已保存歌词到曲库：${res.file_name}（${res.line_count} 行）`, "ok");
+        refreshHealth();
+      } catch (e) { toast("保存歌词失败: " + e.message, "err", 5000); }
+    });
     $("#lyric-download").addEventListener("click", () => {
       if (!state.lyricModal) return;
       const a = document.createElement("a");
@@ -2085,6 +2307,7 @@ body.player-open .batch-bar { bottom: 96px; }
       a.click();
     });
 
+    $("#lib-lyric-only").addEventListener("change", (e) => { state.libLyricOnly = e.target.checked; renderLibrary(); });
     $("#lib-filter").addEventListener("input", renderLibrary);
     $("#lib-refresh").addEventListener("click", fetchLibrary);
     $("#lib-play-all").addEventListener("click", () => {
