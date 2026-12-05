@@ -15,8 +15,11 @@ use crate::lyric::{self, LyricData};
 use super::crypto;
 
 const API_BASE: &str = "https://music.163.com";
+const INTERFACE_BASE: &str = "https://interface.music.163.com";
 const REFERER: &str = "https://music.163.com/";
 const ORIGIN: &str = "https://music.163.com";
+const PC_QR_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 NeteaseMusicDesktop/3.1.17.204416";
+const PC_BASE_COOKIE: &str = "os=pc; appver=3.1.17.204416; channel=netease";
 
 /// 登录态：只保存 Cookie 串与写进 Cookie 的 csrf。uid/昵称/会员等级在 auth 子命令里
 /// 通过 account() 实时查询，避免把过期信息落盘。
@@ -339,9 +342,14 @@ impl Client {
             .header("Referer", REFERER)
             .header("Origin", ORIGIN)
             .body(body);
-        if !self.auth.cookie.is_empty() {
-            request = request.header("Cookie", &self.auth.cookie);
-        }
+        let cookie_header = if self.auth.cookie.is_empty() {
+            PC_BASE_COOKIE.to_string()
+        } else if self.auth.cookie.contains("appver=") {
+            self.auth.cookie.clone()
+        } else {
+            format!("{PC_BASE_COOKIE}; {}", self.auth.cookie)
+        };
+        request = request.header("Cookie", cookie_header);
         let response = request
             .send()
             .with_context(|| format!("请求 {path} 失败"))?;
@@ -540,9 +548,46 @@ impl Client {
         })
     }
 
-    /// 未登录时按二维码类型 1（网页登录）申请 unikey。
+    /// PC 客户端接口 POST（用于二维码登录 type=3，避免旧版 type=1 触发「请更换新版本」）。
+    fn pc_qr_post_raw(&self, path: &str, form_body: &str) -> Result<(Value, Vec<(String, String)>)> {
+        let url = format!("{INTERFACE_BASE}{path}");
+        let response = self
+            .http
+            .post(&url)
+            .header("User-Agent", PC_QR_UA)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Referer", REFERER)
+            .header("Origin", ORIGIN)
+            .header("Cookie", PC_BASE_COOKIE)
+            .body(form_body.to_string())
+            .send()
+            .with_context(|| format!("请求 {path} 失败"))?;
+        let status = response.status();
+        let mut headers = Vec::new();
+        for (name, value) in response.headers() {
+            headers.push((
+                name.as_str().to_string(),
+                value.to_str().unwrap_or("").to_string(),
+            ));
+        }
+        let text = response
+            .text()
+            .with_context(|| format!("读取 {path} 响应失败"))?;
+        if !status.is_success() {
+            bail!("{path} 返回 HTTP {status}: {}", truncate(&text, 200));
+        }
+        let value: Value = serde_json::from_str(&text)
+            .with_context(|| format!("解析 {path} 响应失败: {}", truncate(&text, 200)))?;
+        Ok((value, headers))
+    }
+
+    /// 申请网易云扫码登录 unikey：优先使用 PC 客户端 type=3 链路，避免旧版 type=1 触发「请更换新版本」拦截。
     pub fn qr_unikey(&self) -> Result<String> {
-        let value = self.weapi_post("/weapi/login/qrcode/unikey?type=1", json!({ "type": 1 }))?;
+        let primary = self.pc_qr_post_raw("/api/login/qrcode/unikey", "type=3");
+        let value = match primary {
+            Ok((v, _)) if v.get("code").and_then(Value::as_i64) == Some(200) && v.get("unikey").and_then(Value::as_str).is_some() => v,
+            _ => self.weapi_post("/weapi/login/qrcode/unikey?type=3", json!({ "type": 3 }))?,
+        };
         if value.get("code").and_then(Value::as_i64) != Some(200) {
             bail!(
                 "申请二维码失败: {}",
@@ -562,10 +607,14 @@ impl Client {
     /// 轮询二维码扫码状态：800 过期 / 801 等待扫码 / 802 已扫码待确认 / 803 成功。
     /// 成功时返回服务端 Set-Cookie 里落的全部登录 Cookie。
     pub fn qr_check(&self, key: &str) -> Result<(i64, String, String)> {
-        let (value, headers) = self.weapi_post_raw(
-            "/weapi/login/qrcode/client/login?type=1",
-            json!({ "key": key, "type": 1 }),
-        )?;
+        let form = format!("key={}&type=3", crate::util::url_encode(key));
+        let (value, headers) = match self.pc_qr_post_raw("/api/login/qrcode/client/login", &form) {
+            Ok(res) => res,
+            Err(_) => self.weapi_post_raw(
+                "/weapi/login/qrcode/client/login?type=3",
+                json!({ "key": key, "type": 3 }),
+            )?,
+        };
         let code = value.get("code").and_then(Value::as_i64).unwrap_or(-1);
         let message = value
             .get("message")

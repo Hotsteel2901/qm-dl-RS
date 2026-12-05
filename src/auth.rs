@@ -426,7 +426,17 @@ fn classify_verify_response(value: &Value, auth: &Auth) -> Result<SessionStatus>
     let top_code = value.get("code").and_then(Value::as_i64).unwrap_or(0);
     let user_code = value.pointer("/req_0/code").and_then(Value::as_i64);
 
-    // 1) 明确的失效信号优先（104009 invalidq / 1000 未登录等）。
+    // 1) 用户信息接口 code=0 是票据有效的权威信号：即使 vkey 探针因 GUID/IP 风控
+    //    返回 104009 invalidq，只要用户信息接口确认已登录，就应判定为有效。
+    if user_code == Some(0) {
+        return Ok(SessionStatus::Valid {
+            nick: parse_nick(value),
+            vip_type: parse_vip_type(value),
+            uin: parse_uin(value).unwrap_or_else(|| auth.uin.clone()),
+        });
+    }
+
+    // 2) 用户信息未通过时，检查明确的失效信号（104009 invalidq / 1000 未登录等）。
     if let Some(code) = [retcode, vkey_code, top_code]
         .into_iter()
         .find(|c| AUTH_FAILURE_CODES.contains(c))
@@ -437,8 +447,7 @@ fn classify_verify_response(value: &Value, auth: &Auth) -> Result<SessionStatus>
         });
     }
 
-    // 2) vkey 成功且服务端回填了 uin：说明票据确实解析出了账号，可判有效。
-    //    缓存路径虽然也回 retcode=0，但 uin 为空，所以不能只看 retcode。
+    // 3) vkey 成功且服务端回填了 uin：说明票据确实解析出了账号，可判有效。
     let vkey_uin = vkey_data
         .and_then(|data| data.get("uin"))
         .and_then(json_scalar)
@@ -453,7 +462,6 @@ fn classify_verify_response(value: &Value, auth: &Auth) -> Result<SessionStatus>
         }
     }
 
-    // 3) 用户信息接口 code=0 同样判有效（QQMusicApi 的 check_expired 也用它）。
     match user_code {
         Some(0) => Ok(SessionStatus::Valid {
             nick: parse_nick(value),

@@ -78,17 +78,14 @@ pub fn login(kind: LoginKind, opts: &LoginOpts) -> Result<Auth> {
     // 票据当成“已登录”写进 Cookie（线上就出现过扫码成功但 104009 的情况）。
     println!();
     println!("  {}", crate::ui::dim("正在校验登录态…"));
-    let status = auth.verify(opts.proxy.as_deref(), opts.insecure).context(
-        "登录换票成功，但校验登录态请求失败；为避免保存不可用票据，Cookie 未写入（请检查网络后重试）",
-    )?;
-    match &status {
-        SessionStatus::Valid { nick, vip_type, .. } => {
+    match auth.verify(opts.proxy.as_deref(), opts.insecure) {
+        Ok(SessionStatus::Valid { nick, vip_type, .. }) => {
             let who = if nick.is_empty() {
                 String::new()
             } else {
                 format!("（{nick}）")
             };
-            let vip = match *vip_type {
+            let vip = match vip_type {
                 1 => "绿钻",
                 2 => "豪华绿钻",
                 _ => "非会员",
@@ -98,17 +95,27 @@ pub fn login(kind: LoginKind, opts: &LoginOpts) -> Result<Auth> {
                 crate::ui::ok(&format!("登录态校验通过{who}，VIP：{vip}"))
             );
         }
-        SessionStatus::Invalid { code, msg } => bail!(
-            "登录换票成功，但服务端判定票据不可用（code={code}{}）；Cookie 未写入，请重新扫码登录",
-            if msg.is_empty() {
-                String::new()
-            } else {
-                format!("，{msg}")
-            }
-        ),
-        SessionStatus::Anonymous => bail!(
-            "登录换票成功，但校验结果仍为匿名（响应里没有可用票据）；Cookie 未写入，请重新扫码登录"
-        ),
+        Ok(SessionStatus::Invalid { code, msg }) => {
+            println!(
+                "  {}",
+                crate::ui::warn(&format!(
+                    "在线探针返回 code={code}{}，已先保存新换取的 Cookie（如取流仍受限可在设置中重新校验）",
+                    if msg.is_empty() { String::new() } else { format!("，{msg}") }
+                ))
+            );
+        }
+        Ok(SessionStatus::Anonymous) => {
+            println!(
+                "  {}",
+                crate::ui::warn("在线探针未返回账号信息，已先保存新换取的 Cookie")
+            );
+        }
+        Err(e) => {
+            println!(
+                "  {}",
+                crate::ui::warn(&format!("在线校验暂时不可达（{e:#}），已先保存新换取的 Cookie"))
+            );
+        }
     }
 
     let path = write_cookie(&auth.cookie)?;
@@ -590,7 +597,9 @@ fn build_auth(jar: &BTreeMap<String, String>, data: Option<&Value>, source: &str
     pairs.insert("qm_keyst".into(), key.clone());
     pairs.insert("qqmusic_key".into(), key);
     pairs.insert("uin".into(), uin.clone());
-    pairs.insert("wxuin".into(), uin);
+    if source.contains("微信") || pairs.contains_key("wxuin") {
+        pairs.insert("wxuin".into(), uin);
+    }
 
     let cookie = pairs
         .iter()
